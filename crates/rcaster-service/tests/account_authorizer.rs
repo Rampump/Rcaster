@@ -38,11 +38,66 @@ async fn ntrip1_uses_the_mountpoint_upload_password() {
         .authorize_source("C63", SourceCredentials::Ntrip1 { password: "upload" })
         .await
         .expect("NTRIP1 source");
-    assert_eq!(authorized.user_id, "owner-id");
+    assert_eq!(authorized.user_id, "ntrip1:C63");
+    assert_eq!(authorized.username, "NTRIP1");
 
     assert_eq!(
         authorizer
             .authorize_source("C63", SourceCredentials::Ntrip1 { password: "wrong" })
+            .await,
+        Err(AuthError::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn ntrip1_password_auth_does_not_require_a_mountpoint_owner() {
+    let mut mountpoint = test_mountpoint(Some(hash_password("upload").unwrap()));
+    mountpoint.owner_user_id = None;
+    let authorizer = AccountAuthorizer::new(
+        AccountSnapshot::new([], [mountpoint]).expect("ownerless NTRIP1 mountpoint"),
+    );
+
+    let authorized = authorizer
+        .authorize_source("C63", SourceCredentials::Ntrip1 { password: "upload" })
+        .await
+        .expect("NTRIP1 source");
+    assert_eq!(authorized.user_id, "ntrip1:C63");
+    assert_eq!(authorized.username, "NTRIP1");
+    assert_eq!(
+        authorizer
+            .authorize_source(
+                "C63",
+                SourceCredentials::Ntrip2 {
+                    username: "owner",
+                    password: "secret",
+                },
+            )
+            .await,
+        Err(AuthError::Unauthorized)
+    );
+}
+
+#[tokio::test]
+async fn virtual_mountpoint_authorizes_an_enabled_ntrip_user_without_a_mountpoint() {
+    let user = test_user(true, &hash_password("secret").unwrap());
+    let authorizer =
+        AccountAuthorizer::new(AccountSnapshot::new([user], []).expect("account snapshot"));
+
+    let authorized = authorizer
+        .authorize_virtual_client(Some(ClientCredentials::Basic {
+            username: "owner",
+            password: "secret",
+        }))
+        .await
+        .expect("virtual client");
+    assert_eq!(authorized.user_id, "owner-id");
+    assert_eq!(authorized.mountpoint_mod_revision, 0);
+    assert_eq!(
+        authorizer
+            .authorize_virtual_client(Some(ClientCredentials::Basic {
+                username: "owner",
+                password: "wrong",
+            }))
             .await,
         Err(AuthError::Unauthorized)
     );
@@ -311,7 +366,7 @@ fn test_mountpoint(ntrip1_password_hash: Option<String>) -> Mountpoint {
         schema_version: 1,
         mod_revision: 1,
         mountpoint: "C63".to_owned(),
-        owner_user_id: "owner-id".to_owned(),
+        owner_user_id: Some("owner-id".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: ntrip1_password_hash,
         advertise: true,

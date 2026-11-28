@@ -10,11 +10,21 @@ use crate::{
     account_directory::{AccountDirectory, AccountDirectoryError},
     admin_auth::valid_login_username,
     auth::AuthConcurrencyLimiter,
+    web_security::RequestScheme,
 };
 
-pub const PUBLIC_SESSION_COOKIE: &str = "rcaster_web_session";
+pub const PUBLIC_SESSION_COOKIE_HTTP: &str = "rcaster_web_session";
+pub const PUBLIC_SESSION_COOKIE_TLS: &str = "rcaster_web_session_tls";
+pub const PUBLIC_SESSION_COOKIE: &str = PUBLIC_SESSION_COOKIE_TLS;
 pub const PUBLIC_SESSION_TTL_S: i64 = 3600;
 pub const MONITOR_TICKET_TTL_S: i64 = 60;
+
+pub fn public_session_cookie(scheme: RequestScheme) -> &'static str {
+    match scheme {
+        RequestScheme::Http => PUBLIC_SESSION_COOKIE_HTTP,
+        RequestScheme::Https => PUBLIC_SESSION_COOKIE_TLS,
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PublicSession {
@@ -50,6 +60,7 @@ pub struct MonitorTicket {
 pub struct PublicIdentity {
     pub user_id: String,
     pub username: String,
+    pub role: String,
     pub auth_version: u64,
     pub session_id: String,
     pub csrf_token: String,
@@ -139,6 +150,7 @@ pub async fn login(
         identity: PublicIdentity {
             user_id: user.user_id,
             username: user.username,
+            role: role_name(user.role),
             auth_version: user.auth_version,
             session_id,
             csrf_token,
@@ -170,10 +182,11 @@ pub async fn authenticate(
         return Err(PublicAuthError::Invalid);
     }
     verify_secret(session.token_hash.clone(), secret.to_owned()).await?;
-    current_user(directory, &session.user_id, session.auth_version).await?;
+    let user = current_user(directory, &session.user_id, session.auth_version).await?;
     Ok(PublicIdentity {
         user_id: session.user_id,
         username: session.username,
+        role: role_name(user.role),
         auth_version: session.auth_version,
         session_id: session.session_id,
         csrf_token: session.csrf_token,
@@ -273,12 +286,21 @@ pub async fn consume_ticket(
         PublicIdentity {
             user_id: user.user_id,
             username: user.username,
+            role: role_name(user.role),
             auth_version: user.auth_version,
             session_id: ticket.session_id,
             csrf_token: String::new(),
         },
         ticket.source_generation,
     ))
+}
+
+fn role_name(role: rcaster_core::account::UserRole) -> String {
+    match role {
+        rcaster_core::account::UserRole::User => "user",
+        rcaster_core::account::UserRole::Admin => "admin",
+    }
+    .to_owned()
 }
 
 pub async fn still_authorized(directory: &AccountDirectory, identity: &PublicIdentity) -> bool {

@@ -49,7 +49,7 @@ async fn standalone_public_sessions_and_tickets_use_local_state() {
         schema_version: 1,
         mod_revision: 1,
         mountpoint: "C63".to_owned(),
-        owner_user_id: "owner-id".to_owned(),
+        owner_user_id: Some("owner-id".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise: true,
@@ -105,20 +105,36 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
     fallback.coverage_radius_m = Some(25_000.0);
     let accounts = AccountDirectory::static_snapshot(
         AccountSnapshot::new(
-            [User {
-                schema_version: 1,
-                mod_revision: 1,
-                user_id: "owner-id".to_owned(),
-                username: "owner".to_owned(),
-                password_hash: "hash".to_owned(),
-                auth_version: 1,
-                enabled: true,
-                ntrip_enabled: true,
-                web_enabled: true,
-                role: UserRole::User,
-                created_at: "2026-11-22T00:00:00Z".to_owned(),
-                updated_at: "2026-11-22T00:00:00Z".to_owned(),
-            }],
+            [
+                User {
+                    schema_version: 1,
+                    mod_revision: 1,
+                    user_id: "owner-id".to_owned(),
+                    username: "owner".to_owned(),
+                    password_hash: "hash".to_owned(),
+                    auth_version: 1,
+                    enabled: true,
+                    ntrip_enabled: true,
+                    web_enabled: true,
+                    role: UserRole::User,
+                    created_at: "2026-11-22T00:00:00Z".to_owned(),
+                    updated_at: "2026-11-22T00:00:00Z".to_owned(),
+                },
+                User {
+                    schema_version: 1,
+                    mod_revision: 1,
+                    user_id: "portal-admin".to_owned(),
+                    username: "portal-admin".to_owned(),
+                    password_hash: hash_password("admin-secret").expect("admin hash"),
+                    auth_version: 1,
+                    enabled: true,
+                    ntrip_enabled: false,
+                    web_enabled: true,
+                    role: UserRole::Admin,
+                    created_at: "2026-11-22T00:00:00Z".to_owned(),
+                    updated_at: "2026-11-22T00:00:00Z".to_owned(),
+                },
+            ],
             [
                 mountpoint("C63", "east", true),
                 fallback,
@@ -145,12 +161,15 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
             monitor_starts: Default::default(),
             map_tiles: Some(PublicMapTiles {
                 url_template: "https://tiles.example.test/{z}/{x}/{y}.png".to_owned(),
+                fallback_url_templates: vec![],
+                label_url_template: None,
                 attribution: "Test tiles".to_owned(),
                 min_zoom: 1,
                 max_zoom: 18,
                 coordinate_system: PublicMapCoordinateSystem::Gcj02,
             }),
             proxy_protocol: None,
+            trusted_http_proxy: None,
             connections: Arc::new(ConnectionController::default()),
             auth_limiter: Default::default(),
         },
@@ -160,13 +179,26 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
     ));
 
     let page = request(address, "/").await;
-    assert!(page.contains("RCaster public stations"));
+    assert!(page.contains("Rcaster"));
+    assert!(page.contains("(2RTK NTRIP Caster)"));
+    assert!(page.contains("2RTK.com"));
+    assert!(page.contains("i@jia.im"));
+    assert!(page.contains(env!("CARGO_PKG_VERSION")));
+    assert!(!page.contains("Strict-Transport-Security"));
     assert!(page.contains("Content-Security-Policy"));
     assert!(page.contains("<svg id=\"map\""));
     assert!(page.contains("<svg id=\"skyplot\""));
     assert!(page.contains("tile-layer"));
     assert!(page.contains("data-freshness"));
     assert!(page.contains("https://tiles.example.test"));
+    assert!(page.contains("id=\"portal-sidebar\""));
+    assert!(page.contains("id=\"portal-login-button\""));
+    assert!(page.contains("id=\"portal-language\""));
+    assert!(page.contains("id=\"map-provider\""));
+    assert!(page.contains("id=\"admin-frame\""));
+    assert!(page.contains("data-capability=\"admin\""));
+    assert!(page.contains("[hidden]{display:none!important}"));
+    assert!(page.contains("id=\"map-empty-state\""));
     assert!(page.contains("<script src=\"/app.js\" defer>"));
     assert!(!page.contains("<script>"));
 
@@ -198,8 +230,16 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
         "/api/v1/public/map/stations",
         "Data stale.",
         "refreshPublicSession",
+        "portalLogin",
+        "renderPortalNavigation",
+        "/admin/v1/auth/login",
+        "#/map",
+        "/admin/?embed=1&lang=",
+        "admin-frame",
+        "function setLocale",
+        "function setMapProvider",
         "if(socket!==next)return",
-        "status.textContent='Live: '+mountpoint",
+        "t('status.live'",
     ] {
         assert!(
             script.contains(expected),
@@ -215,6 +255,17 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
     assert!(!str.contains("owner-id"));
     assert!(!str.contains("password"));
     assert!(str.contains("Cache-Control: public, max-age=5"));
+    let admin_login = request_raw(
+        address,
+        "POST",
+        "/api/v1/auth/login",
+        "Content-Type: application/json\r\n",
+        r#"{"username":"portal-admin","password":"admin-secret"}"#,
+    )
+    .await;
+    assert!(admin_login.starts_with("HTTP/1.1 200 OK"));
+    assert!(admin_login.contains("\"role\":\"admin\""));
+    assert!(admin_login.contains("\"admin\""));
     let etag = header_value(&str, "etag").expect("ETag").to_owned();
     let not_modified = request_raw(
         address,
@@ -334,6 +385,10 @@ async fn public_directory_exposes_only_advertised_anonymous_fields() {
     assert!(map_config.contains("\"attribution\":\"Test tiles\""));
     assert!(map_config.contains("\"max_zoom\":18"));
     assert!(map_config.contains("\"coordinate_system\":\"gcj02\""));
+    assert!(map_config.contains("\"map_options\""));
+    assert!(map_config.contains("\"id\":\"osm\""));
+    assert!(map_config.contains("\"id\":\"amap\""));
+    assert!(map_config.contains("webst01.is.autonavi.com"));
     let history = request(address, "/api/v1/public/streams/C63/history?limit=1").await;
     assert!(history.contains("\"mountpoint\":\"C63\""));
     assert!(history.contains("\"packets\":0"));
@@ -395,6 +450,7 @@ async fn public_login_ticket_and_monitor_websocket_are_single_use() {
             monitor_starts: Default::default(),
             map_tiles: None,
             proxy_protocol: None,
+            trusted_http_proxy: None,
             connections: Arc::clone(&connections),
             auth_limiter: Default::default(),
         },
@@ -421,6 +477,7 @@ async fn public_login_ticket_and_monitor_websocket_are_single_use() {
     .await;
     assert!(login.starts_with("HTTP/1.1 200 OK"));
     assert!(login.contains("Path=/api/v1"));
+    assert!(!login.to_ascii_lowercase().contains("; secure"));
     let cookie = header_value(&login, "set-cookie")
         .and_then(|value| value.split(';').next())
         .expect("cookie")
@@ -429,6 +486,16 @@ async fn public_login_ticket_and_monitor_websocket_are_single_use() {
         .as_str()
         .expect("csrf")
         .to_owned();
+    let session = request_raw(
+        address,
+        "GET",
+        "/api/v1/auth/session",
+        &format!("Cookie: {cookie}\r\n"),
+        "",
+    )
+    .await;
+    assert!(session.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(response_json(&session)["csrf_token"], csrf);
     let ticket_response = request_raw(
         address,
         "POST",
@@ -483,18 +550,26 @@ async fn public_login_ticket_and_monitor_websocket_are_single_use() {
             .expect("snapshot")
             .contains("monitor_snapshot")
     );
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
     connections.cancel_web_user("owner-id");
-    let closed = tokio::time::timeout(Duration::from_secs(2), websocket.next())
-        .await
-        .expect("auth close timeout")
-        .expect("auth close")
-        .expect("auth close frame");
-    assert!(
-        closed
-            .to_text()
-            .expect("auth close text")
-            .contains("AUTH_CHANGED")
-    );
+    // 长连接在取消前可能已经排队了若干周期快照，逐帧读到关闭帧为止。
+    let mut close_text = None;
+    for _ in 0..8 {
+        let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_secs(2), websocket.next()).await
+        else {
+            break;
+        };
+        let Ok(text) = frame.to_text() else {
+            continue;
+        };
+        if text.contains("monitor_closed") {
+            close_text = Some(text.to_owned());
+            break;
+        }
+    }
+    let close_text = close_text.expect("auth close frame");
+    assert!(close_text.contains("AUTH_CHANGED"), "{close_text}");
     drop(websocket);
     assert!(
         websocket_connect(address, path, Some(&ticket_cookie))
@@ -631,6 +706,7 @@ async fn public_monitor_closes_when_source_generation_changes() {
             monitor_starts: Default::default(),
             map_tiles: None,
             proxy_protocol: None,
+            trusted_http_proxy: None,
             connections: Arc::new(ConnectionController::default()),
             auth_limiter: Default::default(),
         },
@@ -775,7 +851,7 @@ fn mountpoint(name: &str, region: &str, advertise: bool) -> Mountpoint {
         schema_version: 1,
         mod_revision: 1,
         mountpoint: name.to_owned(),
-        owner_user_id: "owner-id".to_owned(),
+        owner_user_id: Some("owner-id".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise,

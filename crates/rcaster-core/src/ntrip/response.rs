@@ -10,6 +10,8 @@ pub enum Ntrip1Error {
 pub enum Response<'a> {
     Ntrip1Data,
     Ntrip1Sourcetable {
+        server_version: &'a str,
+        date: &'a str,
         body: &'a str,
     },
     Ntrip1Error(Ntrip1Error),
@@ -40,11 +42,19 @@ impl Response<'_> {
     pub fn encode(self) -> Result<Vec<u8>, ResponseError> {
         match self {
             Self::Ntrip1Data => Ok(b"ICY 200 OK\r\n\r\n".to_vec()),
-            Self::Ntrip1Sourcetable { body } => Ok(format!(
-                "SOURCETABLE 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .into_bytes()),
+            Self::Ntrip1Sourcetable {
+                server_version,
+                date,
+                body,
+            } => {
+                validate_header_value(server_version)?;
+                validate_header_value(date)?;
+                Ok(format!(
+                    "SOURCETABLE 200 OK\r\nServer: NTRIP Rcaster/{server_version}\r\nDate: {date}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes())
+            }
             Self::Ntrip1Error(error) => Ok(match error {
                 Ntrip1Error::BadPassword => b"ERROR - Bad Password\r\n".to_vec(),
                 Ntrip1Error::MountpointUnavailable => {
@@ -58,7 +68,7 @@ impl Response<'_> {
                 validate_header_value(server_version)?;
                 validate_header_value(date)?;
                 Ok(format!(
-                    "HTTP/1.1 200 OK\r\nServer: NTRIP RCaster/{server_version}\r\nDate: {date}\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: gnss/data\r\nCache-Control: no-store, no-cache, max-age=0\r\nPragma: no-cache\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nServer: NTRIP Rcaster/{server_version}\r\nDate: {date}\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: gnss/data\r\nCache-Control: no-store, no-cache, max-age=0\r\nPragma: no-cache\r\nConnection: close\r\n\r\n"
                 )
                 .into_bytes())
             }
@@ -74,7 +84,7 @@ impl Response<'_> {
                 validate_header_value(content_type)?;
                 let connection = if keep_alive { "keep-alive" } else { "close" };
                 Ok(format!(
-                    "HTTP/1.1 200 OK\r\nServer: NTRIP RCaster/{server_version}\r\nDate: {date}\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
+                    "SOURCETABLE 200 OK\r\nServer: NTRIP Rcaster/{server_version}\r\nDate: {date}\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n{body}",
                     body.len()
                 )
                 .into_bytes())

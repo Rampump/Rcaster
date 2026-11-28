@@ -227,6 +227,7 @@ impl MountpointHub {
             .unwrap_or_default()
             .into_iter()
             .collect();
+        #[allow(deprecated)] // Rust 1.88 lacks the renamed `try_update`.
         let id = self
             .inner
             .next_source_id

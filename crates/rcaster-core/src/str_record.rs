@@ -61,7 +61,7 @@ impl StrRecord {
             .as_ref()
             .map(|device| format!("{} {}", device.receiver_type, device.receiver_firmware))
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "RCaster".to_owned());
+            .unwrap_or_else(|| format!("Rcaster {}", env!("CARGO_PKG_VERSION")));
         let (latitude, longitude) = profile
             .position
             .map(position_text)
@@ -95,10 +95,10 @@ impl StrRecord {
             navigation_system: clean_field(&navigation_system),
             network: fields
                 .and_then(|fields| fields.network.clone())
-                .unwrap_or_else(|| "RCaster".to_owned()),
+                .unwrap_or_else(|| "2RTK.com".to_owned()),
             country: fields
                 .and_then(|fields| fields.country.clone())
-                .unwrap_or_else(|| "XXX".to_owned()),
+                .unwrap_or_else(|| "CHN".to_owned()),
             latitude,
             longitude,
             nmea: "0".to_owned(),
@@ -110,12 +110,16 @@ impl StrRecord {
             authentication: "N".to_owned(),
             fee: "N".to_owned(),
             bitrate: "0".to_owned(),
-            misc: if profile.primary_format == Some(DataFormat::Nmea)
-                && !profile.has_correction_data
-            {
-                "nmea_only".to_owned()
-            } else {
-                String::new()
+            misc: {
+                let mut values = vec![
+                    format!("Rcaster/{}", env!("CARGO_PKG_VERSION")),
+                    "i@jia.im".to_owned(),
+                ];
+                if profile.primary_format == Some(DataFormat::Nmea) && !profile.has_correction_data
+                {
+                    values.push("nmea_only".to_owned());
+                }
+                values.join(" ")
             },
         }
     }

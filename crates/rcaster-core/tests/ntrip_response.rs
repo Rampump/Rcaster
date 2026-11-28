@@ -19,15 +19,42 @@ fn encodes_ntrip1_fixed_error_text() {
 #[test]
 fn encodes_ntrip1_sourcetable_with_byte_length() {
     let body = "CAS;CHN;RCaster\r\nENDSOURCETABLE\r\n";
-    let encoded = Response::Ntrip1Sourcetable { body }
-        .encode()
-        .expect("NTRIP1 sourcetable");
+    let encoded = Response::Ntrip1Sourcetable {
+        server_version: "0.1.0",
+        date: "Sat, 22 Nov 2026 10:00:00 GMT",
+        body,
+    }
+    .encode()
+    .expect("NTRIP1 sourcetable");
     let encoded = String::from_utf8(encoded).expect("ASCII response");
 
     assert_eq!(
         encoded,
         format!(
-            "SOURCETABLE 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+            "SOURCETABLE 200 OK\r\nServer: NTRIP Rcaster/0.1.0\r\nDate: Sat, 22 Nov 2026 10:00:00 GMT\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    );
+}
+
+#[test]
+fn encodes_ntrip2_sourcetable_with_ntrip_status_line() {
+    let body = "CAS;2RTK.com;2101;Rcaster 0.1.0\r\nENDSOURCETABLE\r\n";
+    let encoded = Response::Ntrip2Sourcetable {
+        server_version: "0.1.0",
+        date: "Sat, 22 Nov 2026 10:00:00 GMT",
+        content_type: "text/plain",
+        body,
+        keep_alive: false,
+    }
+    .encode()
+    .expect("NTRIP2 sourcetable");
+    let encoded = String::from_utf8(encoded).expect("ASCII response");
+
+    assert_eq!(
+        encoded,
+        format!(
+            "SOURCETABLE 200 OK\r\nServer: NTRIP Rcaster/0.1.0\r\nDate: Sat, 22 Nov 2026 10:00:00 GMT\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     );
@@ -44,7 +71,7 @@ fn encodes_ntrip2_data_headers() {
 
     assert_eq!(
         encoded,
-        b"HTTP/1.1 200 OK\r\nServer: NTRIP RCaster/0.1.0\r\nDate: Sat, 22 Nov 2026 10:00:00 GMT\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: gnss/data\r\nCache-Control: no-store, no-cache, max-age=0\r\nPragma: no-cache\r\nConnection: close\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\nServer: NTRIP Rcaster/0.1.0\r\nDate: Sat, 22 Nov 2026 10:00:00 GMT\r\nNtrip-Version: Ntrip/2.0\r\nContent-Type: gnss/data\r\nCache-Control: no-store, no-cache, max-age=0\r\nPragma: no-cache\r\nConnection: close\r\n\r\n"
     );
 }
 

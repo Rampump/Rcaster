@@ -59,8 +59,9 @@ async fn recovery_keeps_configuration_and_removes_stale_runtime_state() {
             .expect("accounts remain")
             .mountpoint("C63")
             .expect("mountpoint remains")
-            .owner_user_id,
-        "owner"
+            .owner_user_id
+            .as_deref(),
+        Some("owner")
     );
     assert!(prefix(&mut client, &cluster, "runtime/").await.is_empty());
     assert!(prefix(&mut client, &cluster, "online/").await.is_empty());
@@ -123,7 +124,7 @@ async fn write_fixture(client: &mut Client, cluster: &str, password_hash: String
         schema_version: 1,
         mod_revision: 0,
         mountpoint: "C63".to_owned(),
-        owner_user_id: "owner".to_owned(),
+        owner_user_id: Some("owner".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise: true,

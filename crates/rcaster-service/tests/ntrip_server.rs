@@ -31,7 +31,7 @@ impl SourceAuthorizer for TestAuthorizer {
         mountpoint: &str,
         credentials: SourceCredentials<'_>,
     ) -> Result<AuthorizedUser, AuthError> {
-        if matches!(mountpoint, "C63" | "C64")
+        if matches!(mountpoint, "C63" | "C64" | "AUTO_NEAR")
             && matches!(
                 credentials,
                 SourceCredentials::Ntrip1 { password: "secret" }
@@ -79,6 +79,13 @@ impl ClientAuthorizer for TestAuthorizer {
         } else {
             Err(AuthError::Unauthorized)
         }
+    }
+
+    async fn authorize_virtual_client(
+        &self,
+        credentials: Option<ClientCredentials<'_>>,
+    ) -> Result<AuthorizedUser, AuthError> {
+        self.authorize_client("ignored", credentials).await
     }
 }
 
@@ -360,7 +367,7 @@ async fn source_upload_is_fanned_out_to_tcp_subscriber() {
 
 #[tokio::test]
 async fn near_selects_source_from_gga_header_and_forwards_rtcm3() {
-    let (address, shutdown_tx, server) = start_test_near_server().await;
+    let (address, shutdown_tx, server) = start_test_near_server(false).await;
     let frame = synthetic_rtcm3(1074);
     let mut source = TcpStream::connect(address).await.expect("source connect");
     source
@@ -395,6 +402,49 @@ async fn near_selects_source_from_gga_header_and_forwards_rtcm3() {
     client.read_exact(&mut received).await.expect("NEAR frame");
     assert_eq!(received, frame);
 
+    shutdown_tx.send(()).expect("shutdown");
+    server.await.expect("server join").expect("NTRIP server");
+}
+
+#[tokio::test]
+async fn near_virtual_mountpoint_uses_client_authentication() {
+    let (address, shutdown_tx, server) = start_test_near_server(true).await;
+    let gga = nmea_gga(30.0, 0.0);
+    let mut client = TcpStream::connect(address).await.expect("near connect");
+    client
+        .write_all(
+            format!(
+                "GET /AUTO_NEAR HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\n\
+                 Authorization: Basic b3duZXI6c2VjcmV0\r\n\
+                 Ntrip-GGA: {gga}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("near request");
+    assert!(
+        read_http_head(&mut client)
+            .await
+            .starts_with(b"HTTP/1.1 200 OK\r\n")
+    );
+    shutdown_tx.send(()).expect("shutdown");
+    server.await.expect("server join").expect("NTRIP server");
+}
+
+#[tokio::test]
+async fn near_virtual_mountpoint_rejects_source_uploads() {
+    let (address, shutdown_tx, server) = start_test_near_server(false).await;
+    let mut source = TcpStream::connect(address).await.expect("source connect");
+    source
+        .write_all(b"SOURCE secret /AUTO_NEAR\r\n\r\n")
+        .await
+        .expect("near source request");
+    let mut response = Vec::new();
+    source
+        .read_to_end(&mut response)
+        .await
+        .expect("near source response");
+    assert!(response.starts_with(b"ERROR - Bad Password\r\n"));
     shutdown_tx.send(()).expect("shutdown");
     server.await.expect("server join").expect("NTRIP server");
 }
@@ -697,7 +747,7 @@ async fn sourcetable_hides_mountpoints_not_advertised() {
         schema_version: 1,
         mod_revision: 0,
         mountpoint: name.to_owned(),
-        owner_user_id: "owner".to_owned(),
+        owner_user_id: Some("owner".to_owned()),
         enabled,
         ntrip1_upload_password_hash: None,
         advertise,
@@ -1317,13 +1367,15 @@ async fn start_test_server_with_admission(
     .await
 }
 
-async fn start_test_near_server() -> (
+async fn start_test_near_server(
+    client_auth_required: bool,
+) -> (
     SocketAddr,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<io::Result<()>>,
 ) {
     start_test_server_with_admission_inner(
-        false,
+        client_auth_required,
         SessionLimitConfig::default(),
         Some(SourceAdmissionConfig {
             policy: AdmissionPolicy {
@@ -1558,7 +1610,7 @@ fn near_test_accounts() -> AccountDirectory {
                 schema_version: 1,
                 mod_revision: 1,
                 mountpoint: "C63".to_owned(),
-                owner_user_id: "owner".to_owned(),
+                owner_user_id: Some("owner".to_owned()),
                 enabled: true,
                 ntrip1_upload_password_hash: None,
                 advertise: true,

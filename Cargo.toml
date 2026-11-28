@@ -22,6 +22,7 @@ futures-util = "0.3"
 libc = "0.2"
 prost = "0.14.6"
 rand = "0.9"
+rcgen = { version = "0.13.2", features = ["x509-parser"] }
 redb = "2.6.3"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +33,7 @@ der = "0.8"
 x509-cert = "0.3.1"
 x509-ocsp = "0.3.0-rc.1"
 subtle = "2.6"
+time = "0.3.47"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
@@ -39,4 +41,6 @@ tokio-tungstenite = "0.28"
 tonic = { version = "0.14.5", features = ["tls-ring"] }
 tonic-prost = "0.14.5"
 ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+webpki-roots = "0.26"
 x509-parser = { version = "0.16.0", features = ["verify"] }
+zxcvbn = "3.1.1"

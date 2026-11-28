@@ -19,6 +19,8 @@ use crate::{
 pub struct CasterConfig {
     pub schema_version: u8,
     pub generation: u64,
+    #[serde(default = "default_near_mountpoint")]
+    pub near_mountpoint: String,
     #[serde(default)]
     pub source_health: SourceHealthConfig,
     #[serde(default)]
@@ -105,10 +107,19 @@ impl CasterConfig {
         Self {
             schema_version: 1,
             generation,
+            near_mountpoint: default_near_mountpoint(),
             source_health: SourceHealthConfig::default(),
             limits: CasterLimits::default(),
         }
     }
+
+    pub fn near_mountpoint_is_valid(&self) -> bool {
+        rcaster_core::ntrip::validate_mountpoint(&self.near_mountpoint).is_ok()
+    }
+}
+
+fn default_near_mountpoint() -> String {
+    "AUTO_NEAR".to_owned()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -545,7 +556,8 @@ fn decode_config(value: &[u8]) -> Result<CasterConfig, ConfigError> {
     if config.schema_version != 1 {
         return Err(ConfigError::UnsupportedSchema(config.schema_version));
     }
-    if !config.source_health.is_valid()
+    if !config.near_mountpoint_is_valid()
+        || !config.source_health.is_valid()
         || config.limits.max_source_bitrate_bps == 0
         || config.limits.max_sources == 0
         || config.limits.max_validating_sources == 0
@@ -603,6 +615,17 @@ mod tests {
     #[test]
     fn rejects_invalid_config_json() {
         assert!(decode_config(b"{not-json}").is_err());
+    }
+
+    #[test]
+    fn defaults_and_validates_the_cluster_near_mountpoint() {
+        let config = super::CasterConfig::new(1);
+        assert_eq!(config.near_mountpoint, "AUTO_NEAR");
+        assert!(decode_config(&serde_json::to_vec(&config).unwrap()).is_ok());
+
+        let mut invalid = config;
+        invalid.near_mountpoint = "NEAR/extra".to_owned();
+        assert!(decode_config(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 
     #[test]

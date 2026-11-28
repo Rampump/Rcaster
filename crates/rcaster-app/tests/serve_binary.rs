@@ -219,7 +219,10 @@ async fn standalone_backup_restores_a_corrupted_database_snapshot() {
     assert_eq!(restored_user.user_id, original_user.user_id);
     assert_eq!(restored_user.password_hash, original_user.password_hash);
     let restored_mount = restored.mountpoint("C63").expect("restored mountpoint");
-    assert_eq!(restored_mount.owner_user_id, original_user.user_id);
+    assert_eq!(
+        restored_mount.owner_user_id.as_deref(),
+        Some(original_user.user_id.as_str())
+    );
     assert_eq!(
         restored_mount.ntrip1_upload_password_hash,
         original
@@ -509,11 +512,11 @@ async fn serve_loads_accounts_and_accepts_ntrip1_source() {
 }
 
 #[tokio::test]
-async fn serve_loads_certificates_and_accepts_tls_source() {
+async fn serve_rejects_self_signed_ntrip_tls_certificate() {
     let directory = TempDirectory::new();
     let database = directory.path().join("accounts.redb");
     write_accounts(&database);
-    let pki = TestPki::generate(directory.path());
+    let _pki = TestPki::generate(directory.path());
     let config = directory.path().join("caster.json");
     fs::write(
         &config,
@@ -524,123 +527,25 @@ async fn serve_loads_certificates_and_accepts_tls_source() {
             "tls_bind": "127.0.0.1:0",
             "tls_certificate": "server.crt",
             "tls_private_key": "server.key",
+            "tls_expected_names": ["localhost"],
             "head_timeout_ms": 1000
         }))
         .expect("encode config"),
     )
     .expect("write config");
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rcaster"));
-    command
+    let output = Command::new(env!("CARGO_BIN_EXE_rcaster"))
         .arg("serve")
         .arg("--config")
         .arg(&config)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().expect("start rcaster");
-    let stdout = child.stdout.take().expect("child stdout");
-    let mut lines = BufReader::new(stdout).lines();
-    let clear_line = timeout(Duration::from_secs(5), lines.next_line())
+        .output()
         .await
-        .expect("startup timeout")
-        .expect("read stdout")
-        .expect("cleartext listener line");
-    let clear_address = clear_line
-        .strip_prefix("listening on ")
-        .expect("cleartext listener announcement");
-    let tls_line = timeout(Duration::from_secs(5), lines.next_line())
-        .await
-        .expect("TLS startup timeout")
-        .expect("read stdout")
-        .expect("TLS listener line");
-    let address = tls_line
-        .strip_prefix("listening on TLS ")
-        .expect("TLS listener announcement");
-
-    let mut roots = RootCertStore::empty();
-    let (trusted, ignored) = roots.add_parsable_certificates(pki.ca_der);
-    assert_eq!((trusted, ignored), (1, 0));
-    let tls_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(tls_config));
-    let tcp = TcpStream::connect(address)
-        .await
-        .expect("connect TLS listener");
-    let mut stream = connector
-        .connect(ServerName::try_from("localhost").expect("server name"), tcp)
-        .await
-        .expect("TLS handshake");
-    stream
-        .write_all(b"SOURCE upload /C63\r\n\r\n")
-        .await
-        .expect("source request");
-    let mut response = vec![0_u8; b"ICY 200 OK\r\n\r\n".len()];
-    stream
-        .read_exact(&mut response)
-        .await
-        .expect("source success");
-    assert_eq!(response, b"ICY 200 OK\r\n\r\n");
-
-    let mut clear = TcpStream::connect(clear_address)
-        .await
-        .expect("connect cleartext listener");
-    clear
-        .write_all(b"SOURCE upload /C63\r\n\r\n")
-        .await
-        .expect("cleartext source request");
-    let mut clear_reader = BufReader::new(clear);
-    let mut clear_response = String::new();
-    clear_reader
-        .read_line(&mut clear_response)
-        .await
-        .expect("cleartext source response");
-    assert_eq!(clear_response, "ERROR - Bad Password\r\n");
-
-    let mut clear_client = TcpStream::connect(clear_address)
-        .await
-        .expect("connect cleartext client");
-    clear_client
-        .write_all(
-            b"GET /C63 HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\nAuthorization: Basic b3duZXI6c2VjcmV0\r\n\r\n",
-        )
-        .await
-        .expect("cleartext client request");
-    let mut clear_client_reader = BufReader::new(clear_client);
-    let mut clear_client_response = String::new();
-    clear_client_reader
-        .read_line(&mut clear_client_response)
-        .await
-        .expect("cleartext client response");
-    assert!(clear_client_response.starts_with("HTTP/1.1 401"));
-
-    let tls_client = TcpStream::connect(address)
-        .await
-        .expect("connect TLS client");
-    let mut tls_client = connector
-        .connect(
-            ServerName::try_from("localhost").expect("server name"),
-            tls_client,
-        )
-        .await
-        .expect("TLS client handshake");
-    tls_client
-        .write_all(
-            b"GET /C63 HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\nAuthorization: Basic b3duZXI6c2VjcmV0\r\n\r\n",
-        )
-        .await
-        .expect("TLS client request");
-    let mut tls_client_reader = BufReader::new(tls_client);
-    let mut tls_client_response = String::new();
-    tls_client_reader
-        .read_line(&mut tls_client_response)
-        .await
-        .expect("TLS client response");
-    assert!(tls_client_response.starts_with("HTTP/1.1 200"));
-
-    child.kill().await.expect("stop rcaster");
-    child.wait().await.expect("wait rcaster");
+        .expect("run rcaster");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not publicly trusted"), "{stderr}");
 }
 
 #[tokio::test]
@@ -683,7 +588,7 @@ async fn standalone_admin_tls_login_lists_local_sources() {
         .expect("read stdout")
         .expect("admin listener line");
     let admin_address = admin_line
-        .strip_prefix("admin listening on ")
+        .strip_prefix("admin TLS listening on ")
         .expect("admin listener announcement")
         .to_owned();
     let mut roots = RootCertStore::empty();
@@ -759,6 +664,90 @@ async fn standalone_admin_tls_login_lists_local_sources() {
 }
 
 #[tokio::test]
+async fn serve_starts_plain_admin_and_public_listeners_without_tls() {
+    let directory = TempDirectory::new();
+    let database = directory.path().join("accounts.redb");
+    write_admin_accounts(&database);
+    let clear_port = available_port();
+    let config = directory.path().join("caster.json");
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&json!({
+            "bind": format!("127.0.0.1:{clear_port}"),
+            "admin_plain_bind": "127.0.0.1:0",
+            "public_plain_bind": "127.0.0.1:0",
+            "account_db": database,
+            "client_auth_require_tls": false,
+            "source_auth_require_tls": false,
+            "head_timeout_ms": 1000
+        }))
+        .expect("encode plain listener config"),
+    )
+    .expect("write plain listener config");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rcaster"));
+    command
+        .arg("serve")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().expect("start rcaster");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let admin_line = timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("admin startup timeout")
+        .expect("read stdout")
+        .expect("admin listener line");
+    let admin_address = admin_line
+        .strip_prefix("admin HTTP listening on ")
+        .expect("admin listener announcement");
+    let public_line = timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("public startup timeout")
+        .expect("read stdout")
+        .expect("public listener line");
+    let public_address = public_line
+        .strip_prefix("public HTTP API listening on ")
+        .expect("public listener announcement");
+    let clear_line = timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("clear listener startup timeout")
+        .expect("read stdout")
+        .expect("clear listener line");
+    assert_eq!(clear_line, format!("listening on 127.0.0.1:{clear_port}"));
+
+    let admin = plain_http_request(admin_address, "/admin/").await;
+    assert!(admin.starts_with("HTTP/1.1 200 OK"), "{admin}");
+    assert!(admin.contains("RCaster Admin"));
+    assert!(!admin.contains("Strict-Transport-Security"));
+    let login_body = r#"{"username":"standalone-admin","password":"standalone-secret"}"#;
+    let login = plain_http_request_with(
+        admin_address,
+        "POST",
+        "/admin/v1/auth/login",
+        "Content-Type: application/json\r\n",
+        login_body,
+    )
+    .await;
+    assert!(login.starts_with("HTTP/1.1 200 OK"), "{login}");
+    assert!(login.contains("rcaster_admin_session="));
+    assert!(!login.to_ascii_lowercase().contains("; secure"));
+
+    let public = plain_http_request(public_address, "/").await;
+    assert!(public.starts_with("HTTP/1.1 200 OK"), "{public}");
+    assert!(public.contains("RCaster"));
+    assert!(public.contains("Online stations"));
+    assert!(public.contains(r#"<script src="/app.js""#));
+    assert!(!public.contains("Strict-Transport-Security"));
+
+    child.kill().await.expect("stop rcaster");
+    child.wait().await.expect("wait rcaster");
+}
+
+#[tokio::test]
 async fn serve_starts_public_tls_without_ntrip_tls_listener() {
     let directory = TempDirectory::new();
     let database = directory.path().join("accounts.redb");
@@ -800,7 +789,7 @@ async fn serve_starts_public_tls_without_ntrip_tls_listener() {
         .expect("read stdout")
         .expect("public listener line");
     let public_address = public_line
-        .strip_prefix("public API listening on ")
+        .strip_prefix("public TLS API listening on ")
         .expect("public listener announcement");
     let clear_line = timeout(Duration::from_secs(5), lines.next_line())
         .await
@@ -880,17 +869,29 @@ async fn serve_starts_cluster_admission_from_config() {
         .kill_on_drop(true);
     let mut child = command.spawn().expect("start cluster rcaster");
     let stdout = child.stdout.take().expect("child stdout");
+    let stderr = child.stderr.take().expect("child stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut output = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut output).await;
+        output
+    });
     let mut lines = BufReader::new(stdout).lines();
-    let line = timeout(Duration::from_secs(5), lines.next_line())
-        .await
-        .expect("startup timeout")
-        .expect("read stdout")
-        .expect("listener line");
-    let address = line
-        .strip_prefix("listening on ")
-        .expect("listener announcement");
+    let address = timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(line) = lines.next_line().await.expect("read stdout") else {
+                let stderr = stderr_task.await.expect("stderr task");
+                panic!("cluster rcaster exited before listening: {stderr}");
+            };
+            if let Some(address) = line.strip_prefix("listening on ") {
+                break address.to_owned();
+            }
+        }
+    })
+    .await
+    .expect("startup timeout");
 
-    let mut source = TcpStream::connect(address).await.expect("connect source");
+    let mut source = TcpStream::connect(&address).await.expect("connect source");
     source
         .write_all(b"SOURCE upload /C63\r\n\r\n")
         .await
@@ -917,7 +918,7 @@ fn write_accounts(path: &Path) {
 
 fn write_admin_accounts(path: &Path) {
     let (_, mut mountpoint) = account_records();
-    mountpoint.owner_user_id = "standalone-admin".to_owned();
+    mountpoint.owner_user_id = Some("standalone-admin".to_owned());
     let user = User {
         schema_version: 1,
         mod_revision: 1,
@@ -960,7 +961,7 @@ fn account_records() -> (User, Mountpoint) {
             schema_version: 1,
             mod_revision: 1,
             mountpoint: "C63".to_owned(),
-            owner_user_id: "owner-id".to_owned(),
+            owner_user_id: Some("owner-id".to_owned()),
             enabled: true,
             ntrip1_upload_password_hash: Some(password_hash),
             advertise: true,
@@ -1006,6 +1007,38 @@ async fn read_tls_socket_head(stream: &mut tokio_rustls::client::TlsStream<TcpSt
     })
     .await
     .expect("response head timeout")
+}
+
+async fn plain_http_request(address: &str, path: &str) -> String {
+    plain_http_request_with(address, "GET", path, "", "").await
+}
+
+async fn plain_http_request_with(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &str,
+) -> String {
+    let mut stream = TcpStream::connect(address)
+        .await
+        .expect("connect plain HTTP listener");
+    stream
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write plain HTTP request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("read plain HTTP response");
+    response
 }
 
 fn available_port() -> u16 {

@@ -12,7 +12,7 @@ use rcaster_app::{
     config::{ConfigError, StandaloneConfig},
 };
 use rcaster_service::{
-    account_auth::AccountAuthorizer,
+    account_auth::{AccountAuthorizer, verify_password},
     auth::{SourceAuthorizer, SourceCredentials},
 };
 
@@ -52,6 +52,44 @@ fn loads_config_defaults_and_resolves_account_database_relative_to_config() {
     assert_eq!(health.long_window.as_secs(), 60);
     assert_eq!(health.valid_frame_ratio_min, 0.8);
     assert_eq!(health.alert_clear.as_secs(), 30);
+}
+
+#[test]
+fn loads_separate_http_proxy_trust() {
+    let directory = TempDirectory::new();
+    let path = directory.path().join("caster.json");
+    fs::write(
+        &path,
+        r#"{
+            "bind": "127.0.0.1:2101",
+            "account_db": "accounts.redb",
+            "client_auth_require_tls": false,
+            "source_auth_require_tls": false,
+            "proxy_protocol": {
+                "trusted_l4_cidrs": ["192.0.2.0/24"]
+            },
+            "http_proxy": {
+                "trusted_cidrs": ["127.0.0.1/32", "::1/128"]
+            }
+        }"#,
+    )
+    .expect("write config");
+
+    let config = StandaloneConfig::load(&path).expect("load config");
+    assert_eq!(
+        config
+            .proxy_protocol
+            .expect("L4 proxy protocol")
+            .trusted_l4_cidrs,
+        ["192.0.2.0/24"]
+    );
+    assert_eq!(
+        config
+            .http_proxy
+            .expect("HTTP proxy protocol")
+            .trusted_cidrs,
+        ["127.0.0.1/32", "::1/128"]
+    );
 }
 
 #[test]
@@ -263,6 +301,7 @@ fn resolves_tls_files_and_rejects_partial_tls_configuration() {
             "tls_bind": "127.0.0.1:2102",
             "tls_certificate": "server.crt",
             "tls_private_key": "server.key",
+            "tls_expected_names": ["localhost"],
             "tls_ocsp_response": "server.ocsp",
             "admin_client_crl": "client.crl",
             "relay_client_crl": "relay.crl"
@@ -369,6 +408,7 @@ fn loads_and_validates_online_ocsp_responders() {
             "tls_bind": "127.0.0.1:2102",
             "tls_certificate": "server.crt",
             "tls_private_key": "server.key",
+            "tls_expected_names": ["localhost"],
             "tls_ocsp_responder": {
                 "url": "https://ocsp.example.test",
                 "refresh_interval_s": 900
@@ -430,6 +470,7 @@ fn loads_and_validates_online_ocsp_responders() {
                     "tls_bind": "127.0.0.1:2102",
                     "tls_certificate": "server.crt",
                     "tls_private_key": "server.key",
+                    "tls_expected_names": ["localhost"],
                     "tls_ocsp_responder": {responder}
                 }}"#
             ),
@@ -849,8 +890,13 @@ async fn shipped_example_accounts_authenticate() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/standalone.accounts.json");
     let account_file = AccountFile::from_slice(&fs::read(path).expect("read example accounts"))
         .expect("parse example accounts");
-    let authorizer =
-        AccountAuthorizer::new(account_file.into_snapshot().expect("example snapshot"));
+    let snapshot = account_file.into_snapshot().expect("example snapshot");
+    let admin = snapshot.user_by_username("admin").expect("example admin");
+    assert!(admin.enabled);
+    assert!(admin.web_enabled);
+    assert_eq!(admin.role, rcaster_core::account::UserRole::Admin);
+    assert!(verify_password(&admin.password_hash, "admin123"));
+    let authorizer = AccountAuthorizer::new(snapshot);
 
     let authorized = authorizer
         .authorize_source(
@@ -863,6 +909,74 @@ async fn shipped_example_accounts_authenticate() {
         .await
         .expect("example credentials");
     assert_eq!(authorized.user_id, "owner-id");
+}
+
+#[test]
+fn rejects_wildcard_and_specific_plain_listener_port_overlap() {
+    let directory = TempDirectory::new();
+    let path = directory.path().join("caster.json");
+    fs::write(
+        &path,
+        r#"{
+            "bind": "127.0.0.1:2101",
+            "account_db": "accounts.redb",
+            "client_auth_require_tls": false,
+            "source_auth_require_tls": false,
+            "admin_bind": "0.0.0.0:5759",
+            "admin_plain_bind": "127.0.0.1:5759"
+        }"#,
+    )
+    .expect("write overlapping admin listeners");
+
+    assert!(matches!(
+        StandaloneConfig::load(&path),
+        Err(ConfigError::InvalidBind)
+    ));
+}
+
+#[test]
+fn accepts_plain_admin_and_public_listeners_without_tls() {
+    let directory = TempDirectory::new();
+    let path = directory.path().join("caster.json");
+    fs::write(
+        &path,
+        r#"{
+            "bind": "127.0.0.1:2101",
+            "account_db": "accounts.redb",
+            "client_auth_require_tls": false,
+            "source_auth_require_tls": false,
+            "admin_plain_bind": "127.0.0.1:5758",
+            "public_plain_bind": "127.0.0.1:8443"
+        }"#,
+    )
+    .expect("write plain listener config");
+
+    let config = StandaloneConfig::load(&path).expect("plain listeners should load");
+    assert_eq!(config.admin_plain_bind.as_deref(), Some("127.0.0.1:5758"));
+    assert_eq!(config.public_plain_bind.as_deref(), Some("127.0.0.1:8443"));
+}
+
+#[test]
+fn rejects_public_plain_listener_port_overlap() {
+    let directory = TempDirectory::new();
+    let path = directory.path().join("caster.json");
+    fs::write(
+        &path,
+        r#"{
+            "bind": "127.0.0.1:2101",
+            "account_db": "accounts.redb",
+            "client_auth_require_tls": false,
+            "source_auth_require_tls": false,
+            "public_bind": "0.0.0.0:8444",
+            "public_plain_bind": "127.0.0.1:8444"
+        }"#,
+    )
+    .expect("write overlapping public listeners");
+
+    assert!(matches!(
+        StandaloneConfig::load(&path),
+        Err(ConfigError::InvalidBind)
+    ));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "rcaster-service"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -14,6 +14,7 @@ flate2.workspace = true
 futures-util.workspace = true
 prost.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 rcaster-core = { path = "../rcaster-core" }
 redb.workspace = true
 rustls.workspace = true
@@ -31,15 +32,18 @@ tokio-stream.workspace = true
 tokio-tungstenite.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+time.workspace = true
 ureq.workspace = true
+webpki-roots.workspace = true
 x509-parser.workspace = true
+zxcvbn.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [build-dependencies]
+protoc-bin-vendored = "3"
 tonic-prost-build = "0.14.5"
 
 [dev-dependencies]
-rcgen = "0.13.2"
 ring = "0.17.14"

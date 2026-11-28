@@ -35,7 +35,10 @@ fn builds_standard_str_line_from_profile() {
     assert!(line.starts_with("STR;C63;ANT 1;RTCM 3.3;1005,1074;"));
     assert!(line.contains(";31.2340000;121.4560000;"));
     assert!(line.contains(";Receiver 1.0;none;N;N;0;"));
-    assert!(line.ends_with("0;\r\n"));
+    assert!(line.ends_with(&format!(
+        ";Rcaster/{} i@jia.im\r\n",
+        env!("CARGO_PKG_VERSION")
+    )));
 }
 
 #[test]
@@ -87,7 +90,10 @@ fn configured_mountpoint_fields_survive_when_profile_has_no_position_or_device()
     assert_eq!(record.navigation_system, "GPS+GLO");
     assert_eq!(record.latitude, "31.2000000");
     assert_eq!(record.longitude, "121.4000000");
-    assert_eq!(record.misc, "nmea_only");
+    assert_eq!(
+        record.misc,
+        format!("Rcaster/{} i@jia.im nmea_only", env!("CARGO_PKG_VERSION"))
+    );
 }
 
 #[test]
@@ -131,7 +137,7 @@ fn mountpoint_with_str() -> Mountpoint {
         schema_version: 1,
         mod_revision: 1,
         mountpoint: "C63".to_owned(),
-        owner_user_id: "owner-id".to_owned(),
+        owner_user_id: Some("owner-id".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise: true,

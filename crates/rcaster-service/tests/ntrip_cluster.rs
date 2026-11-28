@@ -100,7 +100,7 @@ async fn uploaded_rtcm3_generates_active_etcd_str_record() {
         schema_version: 1,
         mod_revision: 1,
         mountpoint: "C66".to_owned(),
-        owner_user_id: "owner-id".to_owned(),
+        owner_user_id: Some("owner-id".to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise: true,
@@ -401,7 +401,7 @@ async fn listener_releases_cluster_source_when_connection_closes() {
 
     let mut source = TcpStream::connect(address).await.expect("source");
     source
-        .write_all(b"SOURCE secret /C63\r\nUser-Agent: test-source\r\n\r\n")
+        .write_all(b"SOURCE secret /C63\r\nSource-Agent: NTRIP 2RTKsource\r\n\r\n")
         .await
         .expect("source request");
     let mut response = vec![0_u8; b"ICY 200 OK\r\n\r\n".len()];
@@ -422,7 +422,7 @@ async fn listener_releases_cluster_source_when_connection_closes() {
     .await
     .expect("source session");
     assert_eq!(sessions[0].ntrip_version.as_deref(), Some("1"));
-    assert_eq!(sessions[0].software.as_deref(), Some("test-source"));
+    assert_eq!(sessions[0].software.as_deref(), Some("NTRIP 2RTKsource"));
 
     let mut client = TcpStream::connect(address).await.expect("client");
     client
@@ -873,7 +873,7 @@ async fn second_caster_serves_cached_etcd_str_without_local_source() {
                 schema_version: 1,
                 mod_revision: 1,
                 mountpoint: "C66".to_owned(),
-                owner_user_id: "owner-id".to_owned(),
+                owner_user_id: Some("owner-id".to_owned()),
                 enabled: true,
                 ntrip1_upload_password_hash: None,
                 advertise: true,
@@ -949,7 +949,7 @@ async fn second_caster_serves_cached_etcd_str_without_local_source() {
     .expect("edge response timeout")
     .expect("edge response");
     let response = String::from_utf8(response).expect("UTF-8 source table");
-    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.starts_with("SOURCETABLE 200 OK"), "{response}");
     assert!(response.contains("STR;C66;"));
     assert!(response.contains("1005"));
     assert!(response.contains("1074"));

@@ -125,8 +125,13 @@ async fn accept_loop(
         tokio::select! {
             _ = &mut shutdown => break,
             accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else {
-                    break;
+                let (socket, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if crate::ntrip_server::is_transient_accept_error(&error) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(_) => break,
                 };
                 let Ok(config) = current.read().map(|config| config.clone()) else {
                     break;

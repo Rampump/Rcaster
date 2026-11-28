@@ -394,8 +394,14 @@ pub async fn admit_client(
     user_lock: UserLock,
     request: ClientAdmissionRequest,
 ) -> Result<ClientPermit, AdmissionError> {
-    validate_key_segment(cluster_id, "cluster ID")?;
-    validate_session(&request.session)?;
+    if let Err(error) = validate_key_segment(cluster_id, "cluster ID") {
+        let _ = release_user_lock(client, &user_lock).await;
+        return Err(error);
+    }
+    if let Err(error) = validate_session(&request.session) {
+        let _ = release_user_lock(client, &user_lock).await;
+        return Err(error);
+    }
     if request.session.user_id != user_lock.user_id {
         let _ = release_user_lock(client, &user_lock).await;
         return Err(AdmissionError::SessionIdentityMismatch);
@@ -405,18 +411,49 @@ pub async fn admit_client(
         return Err(AdmissionError::MissingClientIp);
     }
 
-    let current_sessions = read_user_session_count(client, cluster_id, &user_lock.user_id).await?;
+    let current_sessions =
+        match read_user_session_count(client, cluster_id, &user_lock.user_id).await {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = release_user_lock(client, &user_lock).await;
+                return Err(error);
+            }
+        };
     if current_sessions >= request.max_sessions {
         let _ = release_user_lock(client, &user_lock).await;
         return Err(AdmissionError::UserQuotaExceeded);
     }
 
     let session_key = user_session_key(cluster_id, &request.session);
-    let session_value = serde_json::to_vec(&request.session)?;
+    let session_value = match serde_json::to_vec(&request.session) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = release_user_lock(client, &user_lock).await;
+            return Err(error.into());
+        }
+    };
     let mut compares = user_lock.lock.compares().to_vec();
     compares.push(config_compare(cluster_id, &request.config));
-    compares.extend(account_compares(cluster_id, &request.session)?);
+    match account_compares(cluster_id, &request.session) {
+        Ok(compares_to_add) => compares.extend(compares_to_add),
+        Err(error) => {
+            let _ = release_user_lock(client, &user_lock).await;
+            return Err(error);
+        }
+    }
     let mut operations = Vec::new();
+    if let Some(client_ip) = request.session.client_ip.as_deref() {
+        operations.push(TxnOp::put(
+            ip_session_key(cluster_id, client_ip, &request.session.session_id),
+            session_value.clone(),
+            Some(PutOptions::new().with_lease(lease_id)),
+        ));
+    }
+    operations.push(TxnOp::put(
+        mountpoint_session_key(cluster_id, &request.session),
+        session_value.clone(),
+        Some(PutOptions::new().with_lease(lease_id)),
+    ));
 
     if let Some(ip_max_sessions) = request.ip_max_sessions {
         let client_ip = request
@@ -433,7 +470,14 @@ pub async fn admit_client(
                     return Err(error);
                 }
             };
-        let current_ips = read_ip_session_count(client, cluster_id, client_ip).await?;
+        let current_ips = match read_ip_session_count(client, cluster_id, client_ip).await {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = release_lock(client, &ip_lock.lock).await;
+                let _ = release_user_lock(client, &user_lock).await;
+                return Err(error);
+            }
+        };
         if current_ips >= ip_max_sessions {
             let _ = release_lock(client, &ip_lock.lock).await;
             let _ = release_user_lock(client, &user_lock).await;
@@ -441,12 +485,6 @@ pub async fn admit_client(
         }
 
         compares.extend(ip_lock.lock.compares());
-        operations.push(TxnOp::put(
-            ip_session_key(cluster_id, client_ip, &request.session.session_id),
-            session_value.clone(),
-            Some(PutOptions::new().with_lease(lease_id)),
-        ));
-
         let write = write_client_sessions(
             client,
             cluster_id,
@@ -519,8 +557,14 @@ pub async fn admit_source(
     user_lock: UserLock,
     request: SourceAdmissionRequest,
 ) -> Result<SourcePermit, AdmissionError> {
-    validate_key_segment(cluster_id, "cluster ID")?;
-    validate_session(&request.session)?;
+    if let Err(error) = validate_key_segment(cluster_id, "cluster ID") {
+        let _ = release_user_lock(client, &user_lock).await;
+        return Err(error);
+    }
+    if let Err(error) = validate_session(&request.session) {
+        let _ = release_user_lock(client, &user_lock).await;
+        return Err(error);
+    }
     if request.session.user_id != user_lock.user_id
         || request.session.mountpoint != request.source_claim.mountpoint()
         || request.session.user_id != request.source_claim.effective_user_id()
@@ -529,29 +573,60 @@ pub async fn admit_source(
         return Err(AdmissionError::SessionIdentityMismatch);
     }
 
-    let current_sessions = read_user_session_count(client, cluster_id, &user_lock.user_id).await?;
+    let current_sessions =
+        match read_user_session_count(client, cluster_id, &user_lock.user_id).await {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = release_user_lock(client, &user_lock).await;
+                return Err(error);
+            }
+        };
     if current_sessions >= request.max_sessions {
         let _ = release_user_lock(client, &user_lock).await;
         return Err(AdmissionError::UserQuotaExceeded);
     }
 
     let session_key = user_session_key(cluster_id, &request.session);
-    let session_value = serde_json::to_vec(&request.session)?;
-    let session_operation = TxnOp::put(
+    let session_value = match serde_json::to_vec(&request.session) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = release_user_lock(client, &user_lock).await;
+            return Err(error.into());
+        }
+    };
+    let mut session_operations = vec![TxnOp::put(
         session_key,
+        session_value.clone(),
+        Some(PutOptions::new().with_lease(lease_id)),
+    )];
+    if let Some(client_ip) = request.session.client_ip.as_deref() {
+        session_operations.push(TxnOp::put(
+            source_ip_session_key(cluster_id, client_ip, &request.session.session_id),
+            session_value.clone(),
+            Some(PutOptions::new().with_lease(lease_id)),
+        ));
+    }
+    session_operations.push(TxnOp::put(
+        mountpoint_session_key(cluster_id, &request.session),
         session_value,
         Some(PutOptions::new().with_lease(lease_id)),
-    );
+    ));
     let mut compares = user_lock.lock.compares().to_vec();
     compares.push(config_compare(cluster_id, &request.config));
-    compares.extend(account_compares(cluster_id, &request.session)?);
+    match account_compares(cluster_id, &request.session) {
+        Ok(compares_to_add) => compares.extend(compares_to_add),
+        Err(error) => {
+            let _ = release_user_lock(client, &user_lock).await;
+            return Err(error);
+        }
+    }
     let claim = claim_source_with_guards(
         client,
         lease_id,
         cluster_id,
         request.source_claim,
         compares,
-        vec![session_operation],
+        session_operations,
     )
     .await;
     let _ = release_user_lock(client, &user_lock).await;
@@ -585,10 +660,19 @@ pub async fn release_session(
     )];
     if let Some(client_ip) = &session.client_ip {
         operations.push(TxnOp::delete(
-            ip_session_key(cluster_id, client_ip, &session.session_id),
+            match session.session_type {
+                SessionType::Client => ip_session_key(cluster_id, client_ip, &session.session_id),
+                SessionType::Source => {
+                    source_ip_session_key(cluster_id, client_ip, &session.session_id)
+                }
+            },
             Some(DeleteOptions::new()),
         ));
     }
+    operations.push(TxnOp::delete(
+        mountpoint_session_key(cluster_id, session),
+        Some(DeleteOptions::new()),
+    ));
     client
         .txn(Txn::new().and_then(operations))
         .await
@@ -643,6 +727,17 @@ pub(crate) fn ip_session_key(cluster_id: &str, client_ip: &str, session_id: &str
     format!("/rcaster/{cluster_id}/online/ips/{client_ip}/client-sessions/{session_id}")
 }
 
+pub(crate) fn source_ip_session_key(cluster_id: &str, client_ip: &str, session_id: &str) -> String {
+    format!("/rcaster/{cluster_id}/online/ips/{client_ip}/source-sessions/{session_id}")
+}
+
+pub(crate) fn mountpoint_session_key(cluster_id: &str, session: &SessionRecord) -> String {
+    format!(
+        "/rcaster/{cluster_id}/online/mountpoints/{}/sessions/{}",
+        session.mountpoint, session.session_id
+    )
+}
+
 pub(crate) fn config_compare(cluster_id: &str, config: &ConfigSnapshot) -> Compare {
     Compare::mod_revision(
         format!("/rcaster/{cluster_id}/config/caster"),
@@ -670,7 +765,10 @@ fn owner_token() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{owner_token, validate_key_segment};
+    use super::{
+        SessionRecord, ip_session_key, mountpoint_session_key, owner_token, source_ip_session_key,
+        validate_key_segment,
+    };
 
     #[test]
     fn rejects_identifiers_that_escape_an_etcd_key_segment() {
@@ -687,5 +785,33 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn sessions_have_user_ip_and_mountpoint_indexes() {
+        let mut source = SessionRecord::source(
+            "s_source",
+            "ntrip1:C63",
+            "C63",
+            "caster-a",
+            "epoch",
+            "1760000000",
+        );
+        source.client_ip = Some("203.0.113.9".to_owned());
+        source.ntrip_version = Some("1".to_owned());
+        source.software = Some("2RTK Ntrip Server".to_owned());
+
+        assert_eq!(
+            source_ip_session_key("cluster", "203.0.113.9", &source.session_id),
+            "/rcaster/cluster/online/ips/203.0.113.9/source-sessions/s_source"
+        );
+        assert_eq!(
+            mountpoint_session_key("cluster", &source),
+            "/rcaster/cluster/online/mountpoints/C63/sessions/s_source"
+        );
+        assert_eq!(
+            ip_session_key("cluster", "203.0.113.10", "s_client"),
+            "/rcaster/cluster/online/ips/203.0.113.10/client-sessions/s_client"
+        );
     }
 }

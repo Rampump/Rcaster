@@ -1,7 +1,7 @@
 use std::{
     future::Future,
     sync::{Arc, Mutex, RwLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use subtle::ConstantTimeEq;
@@ -27,6 +27,11 @@ pub mod proto {
     tonic::include_proto!("rcaster.admission.v1");
 }
 
+/// 建连上限：coordinator 半开（SYN 无响应）时不允许无限挂起启动流程。
+const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 单次 RPC 上限：准入路径必须快速失败，否则连接任务会永久卡在等协调器。
+const GRPC_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 use proto::{
     AdmissionError as ProtoAdmissionError, AdmitClientRequest, AdmitClientResponse,
     AdmitClientSuccess, AdmitSourceRequest, AdmitSourceResponse, AdmitSourceSuccess,
@@ -35,9 +40,23 @@ use proto::{
     admit_client_response, admit_source_response,
 };
 
+/// Admission client that can rotate across several coordinator replicas.
+///
+/// Only one replica holds the etcd owner lease at a time; standbys answer
+/// `UNAVAILABLE`. Calls therefore walk the endpoint list until one of them
+/// answers, and remember the working endpoint for subsequent calls.
 #[derive(Clone)]
 pub struct GrpcAdmissionClient {
-    inner: AdmissionServiceClient<InterceptedService<Channel, ClientTokenInterceptor>>,
+    endpoints: Vec<String>,
+    auth: EndpointAuth,
+    channels: Vec<Option<Channel>>,
+    active: usize,
+}
+
+#[derive(Clone)]
+enum EndpointAuth {
+    Plain,
+    Mtls(GrpcClientTls),
 }
 
 #[derive(Clone)]
@@ -224,45 +243,147 @@ impl Interceptor for ServerTokenInterceptor {
     }
 }
 
+type AdmissionChannelClient =
+    AdmissionServiceClient<InterceptedService<Channel, ClientTokenInterceptor>>;
+
 impl GrpcAdmissionClient {
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, AdmissionError> {
-        let channel = Channel::from_shared(endpoint.into())
-            .map_err(|_| AdmissionError::CoordinatorUnavailable)?
-            .connect()
-            .await
-            .map_err(|_| AdmissionError::CoordinatorUnavailable)?;
-        Ok(Self {
-            inner: AdmissionServiceClient::with_interceptor(
-                channel,
-                ClientTokenInterceptor { token: None },
-            ),
-        })
+        Self::connect_many([endpoint.into()]).await
     }
 
     pub async fn connect_mtls(
         endpoint: impl Into<String>,
         tls: GrpcClientTls,
     ) -> Result<Self, AdmissionError> {
-        install_crypto_provider();
-        let tls_config = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(tls.ca_certificate_pem))
-            .identity(Identity::from_pem(tls.certificate_pem, tls.private_key_pem))
-            .domain_name(tls.server_name);
-        let channel = Channel::from_shared(endpoint.into())
-            .map_err(|_| AdmissionError::CoordinatorUnavailable)?
-            .tls_config(tls_config)
-            .map_err(|_| AdmissionError::CoordinatorUnavailable)?
-            .connect()
-            .await
-            .map_err(|_| AdmissionError::Unauthenticated)?;
-        Ok(Self {
-            inner: AdmissionServiceClient::with_interceptor(
-                channel,
-                ClientTokenInterceptor {
-                    token: Some(tls.service_token),
-                },
-            ),
-        })
+        Self::connect_many_mtls([endpoint.into()], tls).await
+    }
+
+    /// Connect to the first reachable coordinator in `endpoints`.
+    ///
+    /// The remaining endpoints are kept as failover targets: a call that hits a
+    /// standby (or a dead replica) rotates to the next one instead of failing.
+    pub async fn connect_many<I, S>(endpoints: I) -> Result<Self, AdmissionError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::from_endpoints(
+            endpoints.into_iter().map(Into::into).collect(),
+            EndpointAuth::Plain,
+        )
+        .await
+    }
+
+    /// mTLS variant of [`Self::connect_many`].
+    ///
+    /// Every endpoint must be covered by the same certificate `server_name`,
+    /// because the TLS domain is shared across the endpoint list.
+    pub async fn connect_many_mtls<I, S>(
+        endpoints: I,
+        tls: GrpcClientTls,
+    ) -> Result<Self, AdmissionError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::from_endpoints(
+            endpoints.into_iter().map(Into::into).collect(),
+            EndpointAuth::Mtls(tls),
+        )
+        .await
+    }
+
+    async fn from_endpoints(
+        endpoints: Vec<String>,
+        auth: EndpointAuth,
+    ) -> Result<Self, AdmissionError> {
+        if endpoints.is_empty() || endpoints.iter().any(|endpoint| endpoint.trim().is_empty()) {
+            return Err(AdmissionError::CoordinatorUnavailable);
+        }
+        let mut client = Self {
+            channels: vec![None; endpoints.len()],
+            endpoints,
+            auth,
+            active: 0,
+        };
+        let mut last = AdmissionError::CoordinatorUnavailable;
+        for index in 0..client.endpoints.len() {
+            match client.connect_at(index).await {
+                Ok(()) => {
+                    client.active = index;
+                    return Ok(client);
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    async fn connect_at(&mut self, index: usize) -> Result<(), AdmissionError> {
+        let endpoint = self.endpoints[index].clone();
+        // With several replicas each endpoint must be validated against its own
+        // name; a single endpoint keeps using the configured `server_name`.
+        let per_endpoint_domain = self.endpoints.len() > 1;
+        let builder = Channel::from_shared(endpoint.clone())
+            .map_err(|_| AdmissionError::CoordinatorUnavailable)?;
+        let channel = match self.auth.clone() {
+            EndpointAuth::Plain => builder
+                .connect_timeout(GRPC_CONNECT_TIMEOUT)
+                .timeout(GRPC_RPC_TIMEOUT)
+                .connect()
+                .await
+                .map_err(|_| AdmissionError::CoordinatorUnavailable)?,
+            EndpointAuth::Mtls(tls) => {
+                install_crypto_provider();
+                let domain = if per_endpoint_domain {
+                    endpoint_host(&endpoint).unwrap_or_else(|| tls.server_name.clone())
+                } else {
+                    tls.server_name.clone()
+                };
+                let tls_config = ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(tls.ca_certificate_pem))
+                    .identity(Identity::from_pem(tls.certificate_pem, tls.private_key_pem))
+                    .domain_name(domain);
+                builder
+                    .tls_config(tls_config)
+                    .map_err(|_| AdmissionError::CoordinatorUnavailable)?
+                    .connect_timeout(GRPC_CONNECT_TIMEOUT)
+                    .timeout(GRPC_RPC_TIMEOUT)
+                    .connect()
+                    .await
+                    .map_err(|_| AdmissionError::Unauthenticated)?
+            }
+        };
+        self.channels[index] = Some(channel);
+        Ok(())
+    }
+
+    async fn client_at(&mut self, index: usize) -> Result<AdmissionChannelClient, AdmissionError> {
+        if self.channels[index].is_none() {
+            self.connect_at(index).await?;
+        }
+        let channel = self.channels[index]
+            .clone()
+            .ok_or(AdmissionError::CoordinatorUnavailable)?;
+        let token = match &self.auth {
+            EndpointAuth::Plain => None,
+            EndpointAuth::Mtls(tls) => Some(tls.service_token.clone()),
+        };
+        Ok(AdmissionServiceClient::with_interceptor(
+            channel,
+            ClientTokenInterceptor { token },
+        ))
+    }
+
+    /// Marks `index` dead so the next attempt reconnects instead of reusing a
+    /// channel that is already known to point at a standby or a lost replica.
+    fn retire(&mut self, index: usize) {
+        self.channels[index] = None;
+    }
+
+    /// True when this call failed in a way that another replica may answer.
+    fn should_failover(error: &AdmissionError) -> bool {
+        matches!(error, AdmissionError::CoordinatorUnavailable)
     }
 
     pub async fn admit_client(
@@ -270,20 +391,48 @@ impl GrpcAdmissionClient {
         lease_id: i64,
         request: ClientAdmissionRequest,
     ) -> Result<ClientPermit, AdmissionError> {
-        let response = self
-            .inner
-            .admit_client(request_to_proto(lease_id, &request))
-            .await
-            .map_err(status_to_admission_error)?
-            .into_inner();
-
-        match response.result {
-            Some(admit_client_response::Result::Success(_)) => Ok(ClientPermit {
-                session: request.session,
-            }),
-            Some(admit_client_response::Result::Error(error)) => Err(error_from_proto(error.code)),
-            None => Err(AdmissionError::CoordinatorUnavailable),
+        let proto = request_to_proto(lease_id, &request);
+        let mut last = AdmissionError::CoordinatorUnavailable;
+        for attempt in 0..self.endpoints.len() {
+            let index = (self.active + attempt) % self.endpoints.len();
+            let mut client = match self.client_at(index).await {
+                Ok(client) => client,
+                Err(error) => {
+                    self.retire(index);
+                    last = error;
+                    continue;
+                }
+            };
+            match tokio::time::timeout(GRPC_RPC_TIMEOUT, client.admit_client(proto.clone())).await {
+                Ok(Ok(response)) => {
+                    self.active = index;
+                    let response = response.into_inner();
+                    return match response.result {
+                        Some(admit_client_response::Result::Success(_)) => Ok(ClientPermit {
+                            session: request.session,
+                        }),
+                        Some(admit_client_response::Result::Error(error)) => {
+                            Err(error_from_proto(error.code))
+                        }
+                        None => Err(AdmissionError::CoordinatorUnavailable),
+                    };
+                }
+                Ok(Err(status)) => {
+                    let error = status_to_admission_error(status);
+                    if Self::should_failover(&error) {
+                        self.retire(index);
+                        last = error;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.retire(index);
+                    last = AdmissionError::CoordinatorUnavailable;
+                }
+            }
         }
+        Err(last)
     }
 
     pub async fn admit_source(
@@ -291,21 +440,51 @@ impl GrpcAdmissionClient {
         lease_id: i64,
         request: SourceAdmissionRequest,
     ) -> Result<GrpcSourcePermit, AdmissionError> {
-        let response = self
-            .inner
-            .admit_source(source_request_to_proto(lease_id, &request))
-            .await
-            .map_err(status_to_admission_error)?
-            .into_inner();
-
-        match response.result {
-            Some(admit_source_response::Result::Success(success)) => Ok(GrpcSourcePermit {
-                session: request.session,
-                source_generation: success.source_generation,
-            }),
-            Some(admit_source_response::Result::Error(error)) => Err(error_from_proto(error.code)),
-            None => Err(AdmissionError::CoordinatorUnavailable),
+        let proto = source_request_to_proto(lease_id, &request);
+        let mut last = AdmissionError::CoordinatorUnavailable;
+        for attempt in 0..self.endpoints.len() {
+            let index = (self.active + attempt) % self.endpoints.len();
+            let mut client = match self.client_at(index).await {
+                Ok(client) => client,
+                Err(error) => {
+                    self.retire(index);
+                    last = error;
+                    continue;
+                }
+            };
+            match tokio::time::timeout(GRPC_RPC_TIMEOUT, client.admit_source(proto.clone())).await {
+                Ok(Ok(response)) => {
+                    self.active = index;
+                    let response = response.into_inner();
+                    return match response.result {
+                        Some(admit_source_response::Result::Success(success)) => {
+                            Ok(GrpcSourcePermit {
+                                session: request.session,
+                                source_generation: success.source_generation,
+                            })
+                        }
+                        Some(admit_source_response::Result::Error(error)) => {
+                            Err(error_from_proto(error.code))
+                        }
+                        None => Err(AdmissionError::CoordinatorUnavailable),
+                    };
+                }
+                Ok(Err(status)) => {
+                    let error = status_to_admission_error(status);
+                    if Self::should_failover(&error) {
+                        self.retire(index);
+                        last = error;
+                        continue;
+                    }
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.retire(index);
+                    last = AdmissionError::CoordinatorUnavailable;
+                }
+            }
         }
+        Err(last)
     }
 }
 
@@ -325,6 +504,11 @@ impl AdmissionService for AdmissionGrpcService {
         &self,
         request: Request<AdmitClientRequest>,
     ) -> Result<Response<AdmitClientResponse>, Status> {
+        // A standby replica answers UNAVAILABLE so the client rotates to the
+        // replica that actually holds the owner lease.
+        if !self.coordinator.is_owner() {
+            return Err(Status::unavailable("coordinator is standby"));
+        }
         let request = request.into_inner();
         let lease_id = request.caster_lease_id;
         let request = request_from_proto(request);
@@ -345,6 +529,9 @@ impl AdmissionService for AdmissionGrpcService {
         &self,
         request: Request<AdmitSourceRequest>,
     ) -> Result<Response<AdmitSourceResponse>, Status> {
+        if !self.coordinator.is_owner() {
+            return Err(Status::unavailable("coordinator is standby"));
+        }
         let request = request.into_inner();
         let lease_id = request.caster_lease_id;
         let request = source_request_from_proto(request);
@@ -556,6 +743,20 @@ fn status_to_admission_error(status: Status) -> AdmissionError {
         tonic::Code::ResourceExhausted => AdmissionError::RateLimited,
         _ => AdmissionError::CoordinatorUnavailable,
     }
+}
+
+/// Extracts the host from `scheme://host:port` without pulling in a URL crate.
+fn endpoint_host(endpoint: &str) -> Option<String> {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let authority = rest.split('/').next()?;
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => host,
+        _ => authority,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 fn install_crypto_provider() {

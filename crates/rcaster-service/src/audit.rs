@@ -118,6 +118,9 @@ impl AuditLog {
 }
 
 fn read_recent(path: &Path, limit: usize) -> std::io::Result<Vec<AuditEvent>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut paths = rotated_paths(path);
     paths.push(path.to_path_buf());
     let mut events = VecDeque::with_capacity(limit);
@@ -270,6 +273,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(log.prune().await.unwrap(), 1);
         assert!(!rotated.exists());
+        let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn recent_zero_limit_returns_no_events() {
+        let path =
+            std::env::temp_dir().join(format!("rcaster-audit-zero-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let log = AuditLog::open_with_retention(&path, 1024, Duration::from_secs(86_400)).unwrap();
+        log.record(event(1));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(log.recent(0).await.unwrap().is_empty());
         let _ = fs::remove_file(path);
     }
 

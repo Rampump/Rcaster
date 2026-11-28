@@ -809,7 +809,7 @@ impl AccountDirectory {
             .ok_or(AccountDirectoryError::NotFound)?;
         if snapshot
             .mountpoints()
-            .any(|mountpoint| mountpoint.owner_user_id == user_id)
+            .any(|mountpoint| mountpoint.owner_user_id.as_deref() == Some(user_id))
         {
             return Err(AccountDirectoryError::InUse);
         }
@@ -844,12 +844,20 @@ impl AccountDirectory {
                 .await;
         }
         let snapshot = self.snapshot();
-        let owner = snapshot
-            .user_by_id(&mountpoint.owner_user_id)
-            .filter(|owner| owner.enabled)
-            .ok_or(AccountDirectoryError::InvalidRecord)?;
+        let owner = mountpoint
+            .owner_user_id
+            .as_deref()
+            .map(|owner_user_id| {
+                snapshot
+                    .user_by_id(owner_user_id)
+                    .filter(|owner| owner.enabled)
+                    .ok_or(AccountDirectoryError::InvalidRecord)
+            })
+            .transpose()?;
         let mut users = snapshot.users().cloned().collect::<Vec<_>>();
-        if !users.iter().any(|user| user.user_id == owner.user_id) {
+        if let Some(owner) = owner
+            && !users.iter().any(|user| user.user_id == owner.user_id)
+        {
             users.push(owner.clone());
         }
         AccountSnapshot::new(users, [mountpoint.clone()])?;
@@ -968,7 +976,7 @@ impl AccountDirectory {
         }
         if current
             .mountpoints()
-            .any(|mountpoint| mountpoint.owner_user_id == user_id)
+            .any(|mountpoint| mountpoint.owner_user_id.as_deref() == Some(user_id))
         {
             return Err(AccountDirectoryError::InUse);
         }
@@ -1001,10 +1009,12 @@ impl AccountDirectory {
             (None, Some(_)) => return Err(AccountDirectoryError::Conflict),
             (None, None) => {}
         }
-        current
-            .user_by_id(&mountpoint.owner_user_id)
-            .filter(|owner| owner.enabled)
-            .ok_or(AccountDirectoryError::InvalidRecord)?;
+        if let Some(owner_user_id) = mountpoint.owner_user_id.as_deref() {
+            current
+                .user_by_id(owner_user_id)
+                .filter(|owner| owner.enabled)
+                .ok_or(AccountDirectoryError::InvalidRecord)?;
+        }
         mountpoint.mod_revision = existing
             .as_ref()
             .map(|existing| existing.mod_revision.saturating_add(1))

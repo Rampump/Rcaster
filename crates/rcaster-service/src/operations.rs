@@ -335,7 +335,7 @@ impl OperationManager {
                 .user_by_id(&target)
                 .ok_or_else(|| (404, format!("user {target} not found")))?;
             for mountpoint in snapshot.mountpoints() {
-                if mountpoint.owner_user_id == target {
+                if mountpoint.owner_user_id.as_deref() == Some(target.as_str()) {
                     owned_mountpoints.insert(mountpoint.mountpoint.clone());
                 }
             }
@@ -883,7 +883,7 @@ impl OperationManager {
         if !owner.enabled {
             return failed_owner(target, "OWNER_DISABLED");
         }
-        if mountpoint.owner_user_id == target.owner_user_id
+        if mountpoint.owner_user_id.as_deref() == Some(target.owner_user_id.as_str())
             && owner.mod_revision == target.owner_revision
         {
             return TargetResult {
@@ -906,7 +906,7 @@ impl OperationManager {
             return failed_owner(target, "ACTIVE_SOURCE");
         }
         let mut updated = mountpoint;
-        updated.owner_user_id = target.owner_user_id.clone();
+        updated.owner_user_id = Some(target.owner_user_id.clone());
         updated.updated_at = unix_time().to_string();
         match self
             .runtime
@@ -922,7 +922,7 @@ impl OperationManager {
                             "{} -> {}",
                             snapshot
                                 .mountpoint(&target.mountpoint)
-                                .map(|mountpoint| mountpoint.owner_user_id.as_str())
+                                .and_then(|mountpoint| mountpoint.owner_user_id.as_deref())
                                 .unwrap_or_default(),
                             target.owner_user_id
                         )),

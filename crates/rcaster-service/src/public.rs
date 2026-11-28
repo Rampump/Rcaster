@@ -36,13 +36,17 @@ use crate::{
     connections::ConnectionController,
     health::HealthState,
     hub::MountpointHub,
-    proxy_protocol::{ProxyProtocolConfig, resolve_client_ip},
+    proxy_protocol::{ProxyProtocolConfig, forwarded_client_ip, resolve_client_ip},
     public_auth::{
-        self, PUBLIC_SESSION_COOKIE, PUBLIC_SESSION_TTL_S, PublicAuthError, PublicIdentity,
+        self, PUBLIC_SESSION_COOKIE_HTTP, PUBLIC_SESSION_COOKIE_TLS, PUBLIC_SESSION_TTL_S,
+        PublicAuthError, PublicIdentity, public_session_cookie,
     },
     relay::RelayManager,
     tls_reload::ReloadableTlsConfig,
-    web_security::websocket_origin_allowed,
+    web_security::{
+        RequestScheme, current_request_scheme, scope_request_scheme,
+        websocket_origin_allowed_for_scheme,
+    },
 };
 
 const MONITOR_TICKET_COOKIE: &str = "rcaster_monitor_ticket";
@@ -59,6 +63,7 @@ pub struct PublicState {
     pub monitor_starts: MonitorStartLimiter,
     pub map_tiles: Option<PublicMapTiles>,
     pub proxy_protocol: Option<ProxyProtocolConfig>,
+    pub trusted_http_proxy: Option<ProxyProtocolConfig>,
     pub connections: Arc<ConnectionController>,
     pub auth_limiter: AuthConcurrencyLimiter,
 }
@@ -66,10 +71,54 @@ pub struct PublicState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PublicMapTiles {
     pub url_template: String,
+    pub fallback_url_templates: Vec<String>,
+    pub label_url_template: Option<String>,
     pub attribution: String,
     pub min_zoom: u8,
     pub max_zoom: u8,
     pub coordinate_system: PublicMapCoordinateSystem,
+}
+
+impl PublicMapTiles {
+    pub fn openstreetmap() -> Self {
+        Self {
+            url_template: "https://tile.openstreetmap.de/{z}/{x}/{y}.png".to_owned(),
+            fallback_url_templates: vec![
+                "https://tile.openstreetmap.org/{z}/{x}/{y}.png".to_owned(),
+                "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png".to_owned(),
+                "https://a.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png".to_owned(),
+            ],
+            label_url_template: None,
+            attribution: "© OpenStreetMap contributors".to_owned(),
+            min_zoom: 0,
+            max_zoom: 19,
+            coordinate_system: PublicMapCoordinateSystem::Wgs84,
+        }
+    }
+
+    pub fn amap() -> Self {
+        Self {
+            // 卫星底图 + style=8 透明注记层：single 图源即可显示影像与地名。
+            url_template: "https://webst01.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}"
+                .to_owned(),
+            fallback_url_templates: Vec::new(),
+            label_url_template: Some(
+                "https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}".to_owned(),
+            ),
+            attribution: "© 高德地图".to_owned(),
+            min_zoom: 0,
+            max_zoom: 18,
+            coordinate_system: PublicMapCoordinateSystem::Gcj02,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublicMapOption {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub tiles: PublicMapTiles,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -258,7 +307,14 @@ where
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) if crate::ntrip_server::is_transient_accept_error(&error) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         if !connection_limiter.try_accept() {
             continue;
@@ -271,11 +327,9 @@ where
             let _connection_slot = connection_slot;
             let peer_ip = accepted.1.ip().to_string();
             let mut stream = accepted.0;
-            let _ = timeout(
-                Duration::from_secs(5),
-                handle(&mut stream, &state, &peer_ip),
-            )
-            .await;
+            let _ =
+                scope_request_scheme(RequestScheme::Http, handle(&mut stream, &state, &peer_ip))
+                    .await;
         });
     }
 }
@@ -309,7 +363,14 @@ where
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) if crate::ntrip_server::is_transient_accept_error(&error) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         if !connection_limiter.try_accept() {
             continue;
@@ -331,8 +392,8 @@ where
             if let Ok(Ok(mut stream)) =
                 timeout(Duration::from_secs(5), acceptor.accept(stream)).await
             {
-                let _ = timeout(
-                    Duration::from_secs(5),
+                let _ = scope_request_scheme(
+                    RequestScheme::Https,
                     handle(&mut stream, &state, &peer_ip.to_string()),
                 )
                 .await;
@@ -345,13 +406,21 @@ async fn handle<S>(stream: &mut S, state: &PublicState, peer_ip: &str) -> io::Re
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let request = match read_public_request(stream).await {
-        Ok(request) => request,
-        Err(status) => {
+    let request = match timeout(Duration::from_secs(5), read_public_request(stream)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(status)) => {
             return stream
                 .write_all(&response(
                     status,
                     json!({"code":"BAD_REQUEST","message":"invalid or oversized public request"}),
+                ))
+                .await;
+        }
+        Err(_) => {
+            return stream
+                .write_all(&response(
+                    408,
+                    json!({"code":"REQUEST_TIMEOUT","message":"request timed out"}),
                 ))
                 .await;
         }
@@ -367,13 +436,25 @@ where
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
     let headers = head.lines().skip(1).collect::<Vec<_>>();
+    let peer_ip = peer_ip
+        .parse::<std::net::IpAddr>()
+        .map(|peer_ip| {
+            forwarded_client_ip(
+                peer_ip,
+                header(&headers, "x-forwarded-for"),
+                state.trusted_http_proxy.as_ref(),
+            )
+        })
+        .unwrap_or_else(|_| std::net::IpAddr::from([127, 0, 0, 1]))
+        .to_string();
+    let peer_ip = peer_ip.as_str();
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let query = parse_query(query);
     if method == "GET" && matches!(path, "/" | "/public/") {
         return stream
             .write_all(&html_response(
                 PUBLIC_HTML,
-                state.map_tiles.as_ref().and_then(tile_origin),
+                tile_origins(state.map_tiles.as_ref()),
             ))
             .await;
     }
@@ -477,29 +558,27 @@ where
                     .await;
             }
         };
+        let role = issued.identity.role;
         return stream
             .write_all(&response_with_headers(
                 200,
                 json!({
                     "user_id": issued.identity.user_id,
                     "username": issued.identity.username,
+                    "role": role,
+                    "capabilities": public_capabilities(&role),
                     "csrf_token": issued.identity.csrf_token,
                     "expires_at": issued.expires_at,
                 }),
-                &[(
-                    "Set-Cookie",
-                    format!(
-                        "{PUBLIC_SESSION_COOKIE}={}; Path=/api/v1; HttpOnly; Secure; SameSite=Strict; Max-Age={PUBLIC_SESSION_TTL_S}",
-                        issued.cookie_value
-                    ),
-                )],
+                &[("Set-Cookie", session_cookie(&issued.cookie_value))],
             ))
             .await;
     }
+    let cookie_name = public_session_cookie(current_request_scheme());
     let cookie = header(&headers, "cookie").and_then(|value| {
         value.split(';').find_map(|part| {
             let (name, value) = part.trim().split_once('=')?;
-            (name == PUBLIC_SESSION_COOKIE).then_some(value)
+            (name == cookie_name).then_some(value)
         })
     });
     let identity = match cookie {
@@ -524,12 +603,16 @@ where
             .write_all(&response_with_headers(
                 204,
                 Value::Null,
-                &[(
-                    "Set-Cookie",
-                    format!(
-                        "{PUBLIC_SESSION_COOKIE}=; Path=/api/v1; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
+                &[
+                    (
+                        "Set-Cookie",
+                        session_cookie_named(PUBLIC_SESSION_COOKIE_HTTP, "", 0),
                     ),
-                )],
+                    (
+                        "Set-Cookie",
+                        session_cookie_named(PUBLIC_SESSION_COOKIE_TLS, "", 0),
+                    ),
+                ],
             ))
             .await;
     }
@@ -543,13 +626,28 @@ where
                             "authenticated": true,
                             "user_id": identity.user_id,
                             "username": identity.username,
+                            "role": identity.role,
+                            "capabilities": public_capabilities(&identity.role),
+                            "csrf_token": identity.csrf_token,
                         }),
                     ))
                     .await
             }
-            _ => {
+            Ok(None) | Err(PublicAuthError::Invalid) => {
                 stream
-                    .write_all(&response(401, json!({"code":"UNAUTHENTICATED"})))
+                    .write_all(&response(
+                        200,
+                        json!({
+                            "authenticated": false,
+                            "role": "anonymous",
+                            "capabilities": ["map", "stations"],
+                        }),
+                    ))
+                    .await
+            }
+            Err(_) => {
+                stream
+                    .write_all(&response(503, json!({"code":"UNAVAILABLE"})))
                     .await
             }
         };
@@ -568,8 +666,9 @@ where
             }
         };
     }
-    if method == "POST" && path.starts_with("/api/v1/monitors/") && path.ends_with("/ticket") {
-        let mountpoint = &path["/api/v1/monitors/".len()..path.len() - "/ticket".len()];
+    if method == "POST"
+        && let Some(mountpoint) = monitor_mountpoint(path, "/ticket")
+    {
         let Ok(Some(identity)) = identity else {
             return stream
                 .write_all(&response(401, json!({"code":"UNAUTHENTICATED"})))
@@ -605,8 +704,11 @@ where
         .await
         {
             Ok(ticket) => {
-                let cookie = format!(
-                    "{MONITOR_TICKET_COOKIE}={ticket}; Path=/api/v1/monitors/{mountpoint}/ws; HttpOnly; Secure; SameSite=Strict; Max-Age=60"
+                let cookie = cookie_named(
+                    MONITOR_TICKET_COOKIE,
+                    &ticket,
+                    &format!("/api/v1/monitors/{mountpoint}/ws"),
+                    60,
                 );
                 stream
                     .write_all(&response_with_headers(
@@ -623,8 +725,10 @@ where
             }
         };
     }
-    if method == "GET" && path.starts_with("/api/v1/monitors/") && path.ends_with("/ws") {
-        if !websocket_origin_allowed(&headers) {
+    if method == "GET"
+        && let Some(mountpoint) = monitor_mountpoint(path, "/ws")
+    {
+        if !websocket_origin_allowed_for_scheme(&headers, current_request_scheme()) {
             return stream
                 .write_all(&response(
                     403,
@@ -632,7 +736,6 @@ where
                 ))
                 .await;
         }
-        let mountpoint = &path["/api/v1/monitors/".len()..path.len() - "/ws".len()];
         let ticket = header(&headers, "cookie").and_then(|value| {
             value.split(';').find_map(|part| {
                 let (name, value) = part.trim().split_once('=')?;
@@ -722,9 +825,23 @@ where
         }),
         "/api/v1/mountpoints" => mountpoints(&records, &query),
         "/api/v1/public/map/stations" => map_stations(&records, bbox),
-        "/api/v1/public/map/config" => json!({
-            "tiles": state.map_tiles.as_ref(),
-        }),
+        "/api/v1/public/map/config" => {
+            let tiles = state
+                .map_tiles
+                .clone()
+                .unwrap_or_else(PublicMapTiles::openstreetmap);
+            let options = public_map_options(state.map_tiles.as_ref());
+            let selected = options
+                .iter()
+                .find(|option| option.tiles == tiles)
+                .map(|option| option.id.as_str())
+                .unwrap_or("custom");
+            json!({
+                "tiles": tiles,
+                "selected": selected,
+                "map_options": options,
+            })
+        }
         _ => {
             return stream
                 .write_all(&response(
@@ -737,6 +854,64 @@ where
     stream
         .write_all(&public_cached_json(&headers, body).await)
         .await
+}
+
+fn monitor_mountpoint<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+    path.strip_prefix("/api/v1/monitors/")?
+        .strip_suffix(suffix)
+        .filter(|mountpoint| !mountpoint.is_empty())
+}
+
+fn public_capabilities(role: &str) -> Vec<&'static str> {
+    let mut capabilities = vec!["map", "stations"];
+    if role == "user" || role == "admin" {
+        capabilities.extend(["monitor", "account"]);
+    }
+    if role == "admin" {
+        capabilities.extend([
+            "admin",
+            "sources",
+            "accounts",
+            "near",
+            "security",
+            "operations",
+            "upgrade",
+            "pki",
+            "audit",
+        ]);
+    }
+    capabilities
+}
+
+fn public_map_options(configured: Option<&PublicMapTiles>) -> Vec<PublicMapOption> {
+    let osm = PublicMapTiles::openstreetmap();
+    let amap = PublicMapTiles::amap();
+    let mut options = vec![
+        PublicMapOption {
+            id: "osm".to_owned(),
+            label: "OpenStreetMap".to_owned(),
+            tiles: osm.clone(),
+        },
+        PublicMapOption {
+            id: "amap".to_owned(),
+            label: "AMap".to_owned(),
+            tiles: amap.clone(),
+        },
+    ];
+    if let Some(configured) = configured
+        && configured != &osm
+        && configured != &amap
+    {
+        options.insert(
+            0,
+            PublicMapOption {
+                id: "custom".to_owned(),
+                label: "Configured map".to_owned(),
+                tiles: configured.clone(),
+            },
+        );
+    }
+    options
 }
 
 fn audit_public_login(state: &PublicState, peer_ip: &str, username: &str, result: &str) {
@@ -1334,6 +1509,33 @@ fn response_text_with_headers(status: u16, body: String, extra: &[(&str, String)
     response_bytes_with_headers(status, body.into_bytes(), extra)
 }
 
+fn hsts_header() -> &'static str {
+    match current_request_scheme() {
+        RequestScheme::Https => "Strict-Transport-Security: max-age=31536000\r\n",
+        RequestScheme::Http => "",
+    }
+}
+
+fn session_cookie(value: &str) -> String {
+    session_cookie_named(
+        public_session_cookie(current_request_scheme()),
+        value,
+        PUBLIC_SESSION_TTL_S,
+    )
+}
+
+fn session_cookie_named(name: &str, value: &str, max_age: i64) -> String {
+    cookie_named(name, value, "/api/v1", max_age)
+}
+
+fn cookie_named(name: &str, value: &str, path: &str, max_age: i64) -> String {
+    let secure = match current_request_scheme() {
+        RequestScheme::Https => "; Secure",
+        RequestScheme::Http => "",
+    };
+    format!("{name}={value}; Path={path}; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}")
+}
+
 fn response_bytes_with_headers(
     status: u16,
     mut body: Vec<u8>,
@@ -1369,7 +1571,9 @@ fn response_bytes_with_headers(
     {
         head.push_str("Cache-Control: no-cache\r\n");
     }
-    head.push_str("X-Content-Type-Options: nosniff\r\nStrict-Transport-Security: max-age=31536000\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n");
+    head.push_str("X-Content-Type-Options: nosniff\r\n");
+    head.push_str(hsts_header());
+    head.push_str("Referrer-Policy: no-referrer\r\nConnection: close\r\n");
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -1408,13 +1612,22 @@ fn brotli_json(body: &str) -> io::Result<Vec<u8>> {
     Ok(encoder.into_inner())
 }
 
-fn html_response(body: &str, tile_origin: Option<String>) -> Vec<u8> {
-    let image_sources = tile_origin
-        .map(|origin| format!("'self' data: {origin}"))
-        .unwrap_or_else(|| "'self' data:".to_owned());
+fn html_response(body: &str, tile_origins: Vec<String>) -> Vec<u8> {
+    let body = body.replace("__RCASTER_VERSION__", env!("CARGO_PKG_VERSION"));
+    let image_sources = if tile_origins.is_empty() {
+        "'self' data: blob:".to_owned()
+    } else {
+        format!("'self' data: blob: {}", tile_origins.join(" "))
+    };
+    let connect_sources = if tile_origins.is_empty() {
+        "'self' ws: wss:".to_owned()
+    } else {
+        format!("'self' ws: wss: {}", tile_origins.join(" "))
+    };
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src {image_sources}; connect-src 'self' ws: wss:\r\nX-Content-Type-Options: nosniff\r\nStrict-Transport-Security: max-age=31536000\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src {image_sources}; connect-src {connect_sources}\r\nX-Content-Type-Options: nosniff\r\n{hsts}Referrer-Policy: strict-origin-when-cross-origin\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+        hsts = hsts_header(),
     )
     .into_bytes()
 }
@@ -1428,27 +1641,93 @@ fn javascript_response(body: &str) -> Vec<u8> {
 }
 
 fn tile_origin(tiles: &PublicMapTiles) -> Option<String> {
-    let rest = tiles.url_template.strip_prefix("https://")?;
+    url_origin(&tiles.url_template)
+}
+
+fn url_origin(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
     let end = rest.find(['/', '?']).unwrap_or(rest.len());
     (end > 0).then(|| format!("https://{}", &rest[..end]))
 }
 
-const PUBLIC_HTML: &str = r#"<!doctype html>
+fn tile_origins(configured: Option<&PublicMapTiles>) -> Vec<String> {
+    let mut origins = Vec::new();
+    for option in public_map_options(configured) {
+        if let Some(origin) = tile_origin(&option.tiles) {
+            origins.push(origin);
+        }
+        origins.extend(
+            option
+                .tiles
+                .fallback_url_templates
+                .iter()
+                .filter_map(|url| url_origin(url)),
+        );
+        if let Some(origin) = option
+            .tiles
+            .label_url_template
+            .as_deref()
+            .and_then(url_origin)
+        {
+            origins.push(origin);
+        }
+    }
+    origins.sort();
+    origins.dedup();
+    origins
+}
+
+const PUBLIC_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RCaster Stations</title>
-<style>body{font:15px system-ui;margin:0;background:#f5f6f8;color:#17202a}h1{margin:0;padding:18px 24px;background:#17202a;color:white}main{max-width:1100px;margin:20px auto;padding:0 18px}section{background:white;border:1px solid #d9dee5;border-radius:8px;padding:16px;margin-bottom:14px}input,button{padding:8px;margin:4px}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:7px;border-bottom:1px solid #e5e7eb}pre{white-space:pre-wrap;overflow:auto}svg{width:100%;height:360px;background:#f9fafb;border:1px solid #e5e7eb}#skyplot{max-width:420px;display:block}#map-shell{position:relative;height:360px;overflow:hidden;border:1px solid #e5e7eb;background:#e8eef3}#tile-layer{position:absolute;inset:0;overflow:hidden;background:#e8eef3}#tile-layer img{position:absolute;width:256px;height:256px;user-select:none;pointer-events:none}#map{position:absolute;inset:0;height:100%;border:0;background:transparent;cursor:grab;touch-action:none}#map circle:focus{outline:3px solid #f59e0b;outline-offset:3px}#map-attribution{position:absolute;right:4px;bottom:3px;z-index:3;padding:2px 5px;background:#ffffffd9;font-size:11px;color:#374151}#map-attribution:empty{display:none}canvas{width:100%;height:220px;background:#f9fafb;border:1px solid #e5e7eb}</style></head>
-<body><h1>RCaster public stations</h1><main>
-<section><input id="username" placeholder="username" autocomplete="username"><input id="password" type="password" placeholder="password" autocomplete="current-password"><button onclick="login()">Sign in</button><button onclick="logout()">Sign out</button><p id="session-status" role="status" aria-live="polite">Anonymous directory is read-only.</p><p id="data-freshness" role="status" aria-live="polite"></p><p id="status" role="status" aria-live="polite"></p></section>
-<section><h2>Mountpoints</h2><table><thead><tr><th>Mountpoint</th><th>Format</th><th>Region</th><th>Action</th></tr></thead><tbody id="mounts"></tbody></table></section>
-<section><h2>Live monitor</h2><button id="monitor-retry" hidden onclick="retryMonitor()">Retry monitor</button><div id="satellites">No active source.</div><svg id="skyplot" viewBox="0 0 300 300" role="img" aria-label="Satellite skyplot"></svg><pre id="monitor">Sign in and select Monitor.</pre><canvas id="chart" width="1000" height="220"></canvas></section>
-<section><h2>Station map</h2><div id="map-shell"><div id="tile-layer" aria-hidden="true"></div><svg id="map" viewBox="0 0 1000 360" role="img" aria-label="Station map. Drag to pan; pinch or use the mouse wheel to zoom."></svg><div id="map-attribution"></div></div></section>
-</main><script src="/app.js" defer></script></body></html>"#;
+<title>RCaster</title>
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{width:100%;height:100%;margin:0}body{font:15px system-ui;background:#edf2f6;color:#17202a;overflow:hidden}
+.portal-header{height:64px;display:flex;align-items:center;gap:16px;padding:0 20px;background:#17202a;color:#fff}.portal-brand{font-weight:750;letter-spacing:.2px;white-space:nowrap}.portal-brand-subtitle{font-weight:450;color:#cbd5e1}.portal-spacer{flex:1}.portal-user{display:flex;align-items:center;gap:12px;min-width:0}.portal-user-name{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.portal-user button,.login-card button{border:0;border-radius:7px;padding:9px 15px;background:#e2e8f0;color:#0f172a;font-weight:650}.portal-user button:hover,.login-card button:hover{background:#fff}.portal-language{border:1px solid #475569;border-radius:7px;padding:8px 9px;background:#0f172a;color:#fff}
+.portal-shell{height:calc(100vh - 64px);display:flex}.portal-sidebar{width:240px;flex:none;background:#fff;border-right:1px solid #d9dee5;padding:18px;display:flex;flex-direction:column;overflow:auto}.portal-sidebar nav{display:flex;flex-direction:column;gap:5px}.portal-sidebar a{display:block;color:#334155;text-decoration:none;padding:10px 12px;border-radius:7px}.portal-sidebar a:hover,.portal-sidebar a[aria-current="page"]{background:#e2e8f0;color:#0f172a;font-weight:650}.nav-section{margin:7px 12px 2px;color:#64748b;font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}.portal-admin-nav{display:flex;flex-direction:column;gap:5px;border-top:1px solid #e2e8f0;margin-top:14px;padding-top:10px}.portal-sidebar-footer{margin-top:auto;padding-top:18px;border-top:1px solid #e2e8f0;color:#64748b;font-size:13px}.portal-sidebar-footer button{width:100%;margin-top:10px}
+.portal-brand-meta{display:flex;flex-direction:column;gap:5px;margin-top:10px;font-size:12px}.portal-sidebar .portal-brand-meta a{display:inline;padding:0;color:#2563eb;text-decoration:none}.portal-sidebar .portal-brand-meta a:hover{background:none;text-decoration:underline}
+.portal-content{flex:1;min-width:0;overflow:auto;padding:18px}.portal-page[hidden]{display:none}.portal-page>section{background:#fff;border:1px solid #d9dee5;border-radius:9px;padding:16px;margin-bottom:14px;overflow-x:auto}
+.map-page{height:100%;display:flex;flex-direction:column;min-height:420px}
+.map-controls{position:absolute;right:12px;bottom:12px;display:flex;flex-direction:column;gap:6px;z-index:5}
+.map-controls button{width:34px;height:34px;padding:0;border-radius:8px;border:1px solid #cbd5e1;background:#ffffffdb;font-size:16px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.map-controls button:hover{background:#fff}
+.map-controls button:focus-visible{outline:2px solid #2563eb;outline-offset:1px}
+.map-controls #map-reset{width:auto;padding:0 8px;font-size:12px}
+#portal-toasts{position:fixed;right:16px;bottom:16px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:min(420px,calc(100vw - 32px));pointer-events:none}
+.portal-toast{padding:10px 14px;border-radius:8px;font-size:14px;line-height:1.45;box-shadow:0 10px 30px #0f172a26;background:#17202a;color:#fff;pointer-events:auto}
+.portal-toast.error{background:#b91c1c}
+@media(max-width:700px){#portal-toasts{left:10px;right:10px;bottom:10px;max-width:none}}.map-toolbar{display:flex;align-items:center;gap:14px;margin-bottom:12px}.map-toolbar h1{font-size:24px;margin:0}.map-toolbar p{margin:0;color:#64748b}.map-provider-picker{display:flex;align-items:center;gap:7px;margin-left:auto;color:#475569;font-size:12px}.map-provider-picker select{border:1px solid #cbd5e1;border-radius:7px;padding:7px 28px 7px 9px;background:#fff;color:#17202a}#map-shell{position:relative;flex:1;min-height:420px;overflow:hidden;border:1px solid #cbd5e1;border-radius:10px;background:#e8eef3}#tile-layer{position:absolute;inset:0;overflow:hidden;background:#e8eef3}#tile-layer img{position:absolute;width:256px;height:256px;user-select:none;pointer-events:none}#map{position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent;cursor:grab;touch-action:none}#map circle:focus{outline:3px solid #f59e0b;outline-offset:3px}#map-attribution{position:absolute;right:5px;bottom:4px;z-index:3;padding:2px 6px;background:#ffffffd9;font-size:11px;color:#374151}#map-attribution:empty{display:none}
+input{width:min(360px,100%);padding:9px;margin:4px 0;border:1px solid #cbd5e1;border-radius:6px}table{border-collapse:collapse;width:100%;min-width:620px}td,th{text-align:left;padding:8px;border-bottom:1px solid #e5e7eb}pre{white-space:pre-wrap;overflow:auto;max-width:100%}#skyplot{max-width:420px;width:100%;display:block}canvas{width:100%;height:220px;background:#f9fafb;border:1px solid #e5e7eb}
+#admin-frame{width:100%;height:calc(100vh - 102px);border:0;border-radius:8px;background:#f3f5f7}.login-card{width:min(420px,calc(100vw - 32px));border:0;border-radius:12px;padding:22px;box-shadow:0 24px 80px #0f172a55}.login-card::backdrop{background:#0f172a99}.login-card h2{margin-top:0}.login-card label{display:block;margin:10px 0}.login-card button{width:100%;margin-top:10px;background:#17202a;color:#fff}.login-close{position:absolute;right:12px;top:8px;background:transparent!important;color:#475569!important;width:auto!important;font-size:22px}.map-empty-state{position:absolute;left:50%;top:50%;z-index:2;transform:translate(-50%,-50%);width:min(360px,calc(100% - 32px));padding:18px 20px;border:1px solid #cbd5e1;border-radius:10px;background:#fffffff2;box-shadow:0 12px 36px #0f172a1f;text-align:center;pointer-events:none}.map-empty-state strong{display:block;margin-bottom:5px;font-size:17px}.map-empty-state span{color:#64748b;font-size:13px}
+#status,#session-status{color:#64748b;font-size:13px}#data-freshness[data-stale="true"]{color:#b91c1c!important}
+.mobile-menu{display:none;background:transparent!important;color:#fff!important;padding:6px 10px!important}.login-error{color:#b91c1c;font-size:13px;margin:8px 0 0;min-height:1px}
+@media(max-width:700px){.portal-header{height:60px;padding:0 10px;gap:8px}.portal-brand-subtitle{display:none}.portal-user{gap:8px}.portal-user-name{max-width:72px}.portal-user button{padding:8px 12px}.portal-language{padding:7px}.portal-shell{height:calc(100vh - 60px);display:block}.portal-sidebar{position:fixed;z-index:20;inset:60px max(32px,12vw) 0 0;width:auto;box-shadow:8px 0 30px #0f172a33}.portal-content{padding:10px}.mobile-menu{display:block}.map-toolbar{flex-wrap:wrap}.map-provider-picker{margin-left:0}.map-page{min-height:calc(100vh - 80px)}#map-shell{min-height:calc(100vh - 156px)}#admin-frame{height:calc(100vh - 88px)}}
+</style></head>
+<body>
+<header class="portal-header"><button class="mobile-menu" id="portal-menu" onclick="togglePortalSidebar()" aria-label="Open navigation">☰</button><strong class="portal-brand">Rcaster <span class="portal-brand-subtitle">(2RTK NTRIP Caster)</span></strong><div class="portal-spacer"></div><div class="portal-user"><select id="portal-language" class="portal-language" aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option></select><span id="portal-user-name" class="portal-user-name"></span><button id="portal-login-button" onclick="openPortalLogin()" data-i18n="auth.login">Login</button><button id="portal-logout-button" hidden onclick="logout()" data-i18n="auth.logout">Logout</button></div></header>
+<div class="portal-shell">
+<aside id="portal-sidebar" class="portal-sidebar" hidden>
+<nav aria-label="Portal pages"><p class="nav-section" data-i18n="nav.public">Public</p><a href="#/map" data-capability="map" data-i18n="nav.map">Map</a><a href="#/stations" data-capability="stations" data-i18n="nav.stations">Stations</a><a href="#/monitor" data-capability="monitor" data-i18n="nav.monitor">Monitor</a>
+<div id="portal-admin-nav" class="portal-admin-nav" hidden><p class="nav-section" data-i18n="nav.administration">Administration</p><a href="#/admin/overview" data-capability="admin" data-i18n="nav.overview">Overview</a><a href="#/admin/sources" data-capability="sources" data-i18n="nav.sources">Sources</a><a href="#/admin/users" data-capability="accounts" data-i18n="nav.users">Users</a><a href="#/admin/mountpoints" data-capability="accounts" data-i18n="nav.mountpoints">Mountpoints</a><a href="#/admin/near" data-capability="near" data-i18n="nav.near">Sessions &amp; NEAR</a><a href="#/admin/security" data-capability="security" data-i18n="nav.security">Access Security</a><a href="#/admin/operations" data-capability="operations" data-i18n="nav.operations">Configuration &amp; Operations</a><a href="#/admin/upgrade" data-capability="upgrade" data-i18n="nav.upgrade">Rolling Upgrade</a><a href="#/admin/pki" data-capability="pki" data-i18n="nav.pki">PKI</a><a href="#/admin/audit" data-capability="audit" data-i18n="nav.audit">Audit</a></div>
+</nav>
+<div class="portal-sidebar-footer"><p id="session-status" role="status" aria-live="polite" data-i18n="session.anonymous">Anonymous directory is read-only.</p><p id="status" role="status" aria-live="polite"></p><div class="portal-brand-meta"><span>版本 __RCASTER_VERSION__</span><a href="https://2RTK.com" target="_blank" rel="noopener noreferrer">2RTK.com</a><a href="mailto:i@jia.im">i@jia.im</a></div></div>
+</aside>
+<main id="portal-content" class="portal-content">
+<div id="portal-map-page" class="portal-page map-page"><div class="map-toolbar"><h1 data-i18n="map.onlineStations">Online stations</h1><p id="data-freshness" role="status" aria-live="polite"></p><div class="map-provider-picker"><span data-i18n="map.provider">Map</span><select id="map-provider" aria-label="Map provider" data-i18n-aria="map.provider"><option value="">Loading maps...</option></select></div></div><div id="map-shell"><div id="tile-layer" aria-hidden="true"></div><svg id="map" viewBox="0 0 1000 600" role="img" aria-label="Station map. Drag to pan; pinch or use the mouse wheel to zoom." data-i18n-aria="map.aria"></svg><div id="map-empty-state" class="map-empty-state"><strong data-i18n="map.emptyTitle">No online stations right now</strong><span data-i18n="map.emptyDescription">Stations appear here automatically after a source connects.</span></div><div id="map-controls" class="map-controls"><button type="button" id="map-zoom-in" aria-label="放大" data-i18n-aria="map.zoomIn">+</button><button type="button" id="map-zoom-out" aria-label="缩小" data-i18n-aria="map.zoomOut">−</button><button type="button" id="map-reset" aria-label="复位视野" data-i18n-aria="map.reset">复位</button></div><div id="map-attribution"></div></div></div>
+<div id="portal-stations-page" class="portal-page" hidden><section><h2 data-i18n="stations.title">Mountpoints</h2><table><thead><tr><th data-i18n="table.mountpoint">Mountpoint</th><th data-i18n="table.format">Format</th><th data-i18n="table.region">Region</th><th data-i18n="table.action">Action</th></tr></thead><tbody id="mounts"></tbody></table></section></div>
+<div id="portal-monitor-page" class="portal-page" hidden><section><h2 data-i18n="monitor.title">Live monitor</h2><button id="monitor-retry" hidden onclick="retryMonitor()" data-i18n="monitor.retry">Retry monitor</button><div id="satellites" data-i18n="monitor.noSource">No active source.</div><svg id="skyplot" viewBox="0 0 300 300" role="img" aria-label="Satellite skyplot" data-i18n-aria="monitor.skyplotAria"></svg><pre id="monitor" data-i18n="monitor.signInPrompt">Sign in and select Monitor.</pre><canvas id="chart" width="1000" height="220"></canvas></section></div>
+<div id="portal-admin-page" class="portal-page" hidden><iframe id="admin-frame" title="RCaster administration"></iframe></div>
+</main>
+</div>
+<dialog id="portal-login-dialog" class="login-card" onkeydown="if(event.key==='Enter')portalLogin()"><button class="login-close" aria-label="Close" data-i18n-aria="auth.close" onclick="closePortalLogin()">×</button><h2 data-i18n="auth.signIn">Sign in</h2><label><span data-i18n="auth.username">Username</span> <input id="username" autocomplete="username"></label><label><span data-i18n="auth.password">Password</span> <input id="password" type="password" autocomplete="current-password"></label><p id="portal-login-error" class="login-error" role="alert"></p><button onclick="portalLogin()" data-i18n="auth.signIn">Sign in</button></dialog>
+<script src="/app.js" defer></script></body></html>"##;
 
 const PUBLIC_JS: &str = include_str!("public_app.js");
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorStartLimiter, PublicMapTiles, PublicMonitorLimiter, tile_origin};
+    use super::{
+        MonitorStartLimiter, PublicMapTiles, PublicMonitorLimiter, monitor_mountpoint, tile_origin,
+    };
 
     #[test]
     fn public_monitor_limiter_enforces_user_and_ip_limits() {
@@ -1481,9 +1760,49 @@ mod tests {
     }
 
     #[test]
+    fn default_public_map_uses_openstreetmap() {
+        let tiles = PublicMapTiles::openstreetmap();
+        assert_eq!(
+            tiles.url_template,
+            "https://tile.openstreetmap.de/{z}/{x}/{y}.png"
+        );
+        assert_eq!(
+            tiles.fallback_url_templates,
+            vec![
+                "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+                "https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+                "https://a.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png",
+            ]
+        );
+        assert_eq!(tiles.attribution, "© OpenStreetMap contributors");
+        assert_eq!(
+            tiles.coordinate_system,
+            super::PublicMapCoordinateSystem::Wgs84
+        );
+        assert!(tiles.min_zoom <= tiles.max_zoom);
+    }
+
+    #[test]
+    fn amap_map_uses_satellite_tiles_with_a_transparent_label_overlay() {
+        let tiles = PublicMapTiles::amap();
+        assert!(tiles.url_template.contains("webst01.is.autonavi.com"));
+        assert!(tiles.url_template.contains("style=6"));
+        assert_eq!(
+            tiles.label_url_template.as_deref(),
+            Some("https://webst01.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}")
+        );
+        assert_eq!(
+            tiles.coordinate_system,
+            super::PublicMapCoordinateSystem::Gcj02
+        );
+    }
+
+    #[test]
     fn tile_origin_is_limited_to_the_configured_https_host() {
         let tiles = PublicMapTiles {
             url_template: "https://tiles.example.test/{z}/{x}/{y}.png".to_owned(),
+            fallback_url_templates: vec![],
+            label_url_template: None,
             attribution: "Example".to_owned(),
             min_zoom: 0,
             max_zoom: 18,
@@ -1493,5 +1812,18 @@ mod tests {
             tile_origin(&tiles).as_deref(),
             Some("https://tiles.example.test")
         );
+    }
+
+    #[test]
+    fn monitor_routes_reject_empty_mountpoint_segments() {
+        assert_eq!(
+            monitor_mountpoint("/api/v1/monitors/C63/ticket", "/ticket"),
+            Some("C63")
+        );
+        assert_eq!(
+            monitor_mountpoint("/api/v1/monitors/ticket", "/ticket"),
+            None
+        );
+        assert_eq!(monitor_mountpoint("/api/v1/monitors//ws", "/ws"), None);
     }
 }

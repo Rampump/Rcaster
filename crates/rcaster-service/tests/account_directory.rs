@@ -150,7 +150,7 @@ fn mountpoint(name: &str, owner_user_id: &str) -> Mountpoint {
         schema_version: 1,
         mod_revision: 0,
         mountpoint: name.to_owned(),
-        owner_user_id: owner_user_id.to_owned(),
+        owner_user_id: Some(owner_user_id.to_owned()),
         enabled: true,
         ntrip1_upload_password_hash: None,
         advertise: true,

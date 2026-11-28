@@ -28,7 +28,14 @@ fn decodes_rtcm3_frame_and_profile() {
     assert_eq!(profile.valid_frames, 1);
     assert_eq!(profile.crc_errors, 0);
     assert!(!profile.has_correction_data);
-    assert!(profile.position.is_some());
+    assert_eq!(
+        profile.position.map(|position| (
+            position.latitude_e7,
+            position.longitude_e7,
+            position.height_cm
+        )),
+        Some((358_729_888, 1_383_896_655, 100_386))
+    );
     assert!(profile.station_id.is_some());
 }
 
@@ -101,6 +108,18 @@ fn recognizes_nmea_without_correction_data() {
         )),
         Some((481_173_000, 115_166_667, 54_540))
     );
+}
+
+#[test]
+fn non_ascii_nmea_gsv_does_not_panic_on_a_character_boundary() {
+    let mut line = b"$".to_vec();
+    line.extend_from_slice("€GSV,1,1,00".as_bytes());
+    let checksum = line[1..].iter().fold(0_u8, |value, byte| value ^ byte);
+    line.extend_from_slice(format!("*{checksum:02X}\r\n").as_bytes());
+
+    let mut demux = ProtocolDemux::new();
+    let frames = demux.push(&line);
+    assert!(frames.is_empty());
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::{
 use etcd_client::{Client, Compare, CompareOp, DeleteOptions, PutOptions, Txn, TxnOp};
 use rand::Rng;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
@@ -31,6 +31,15 @@ pub struct CoordinatorOptions {
     pub batch_window: Duration,
     pub owner_lease_ttl_s: i64,
     pub keep_alive: bool,
+    /// When true, [`AdmissionCoordinator::start`] fails if the owner lease is
+    /// already held instead of waiting on standby.
+    ///
+    /// Defaults to `true`: a node that is told to be *the* coordinator should
+    /// fail loudly when another one already serves, rather than silently idling
+    /// in standby where every admission call fails. Replicas that intentionally
+    /// share the role (several `rcaster coordinator` processes behind
+    /// `coordinator_endpoints`) set this to `false`.
+    pub require_owner: bool,
 }
 
 impl Default for CoordinatorOptions {
@@ -40,15 +49,27 @@ impl Default for CoordinatorOptions {
             batch_window: Duration::from_millis(5),
             owner_lease_ttl_s: 15,
             keep_alive: true,
+            require_owner: true,
         }
     }
 }
+
+/// How long a standby waits before retrying the etcd owner campaign.
+const COORDINATOR_RETRY_MIN: Duration = Duration::from_secs(1);
+/// Upper bound for the standby campaign backoff.
+const COORDINATOR_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Random spread added to the campaign backoff so replicas do not sync up.
+const COORDINATOR_RETRY_JITTER_MS: u64 = 250;
+/// How often a serving owner re-checks whether it still holds the lease.
+const OWNER_LIVENESS_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub struct AdmissionCoordinator {
     sender: mpsc::Sender<PendingAdmission>,
     alive: Arc<AtomicBool>,
     done: oneshot::Receiver<()>,
+    stopping: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
 }
 
 enum PendingAdmission {
@@ -97,31 +118,26 @@ impl AdmissionCoordinator {
 
         let cluster_id = cluster_id.into();
         validate_key_segment(&cluster_id, "cluster ID")?;
-        let owner = acquire_owner(&client, &cluster_id, options.owner_lease_ttl_s).await?;
-        let alive = Arc::new(AtomicBool::new(true));
+        let initial_owner = if options.require_owner {
+            Some(acquire_owner(&client, &cluster_id, options.owner_lease_ttl_s).await?)
+        } else {
+            None
+        };
+        let alive = Arc::new(AtomicBool::new(initial_owner.is_some()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
         let (sender, receiver) = mpsc::channel(4096);
         let (done_tx, done_rx) = oneshot::channel();
-        let (keepalive_stop_tx, keepalive_stop_rx) = oneshot::channel();
 
-        if options.keep_alive {
-            let keepalive_client = client.clone();
-            tokio::spawn(keep_owner_alive(
-                keepalive_client,
-                owner.lease_id,
-                options.owner_lease_ttl_s,
-                alive.clone(),
-                keepalive_stop_rx,
-            ));
-        }
-
-        tokio::spawn(run_coordinator(
+        tokio::spawn(supervise_coordinator(
             client,
             cluster_id,
-            owner,
             options,
             receiver,
             alive.clone(),
-            keepalive_stop_tx,
+            stopping.clone(),
+            stop_notify.clone(),
+            initial_owner,
             done_tx,
         ));
 
@@ -129,7 +145,18 @@ impl AdmissionCoordinator {
             sender,
             alive,
             done: done_rx,
+            stopping,
+            stop_notify,
         })
+    }
+
+    /// Whether this replica currently holds the etcd owner lease.
+    ///
+    /// A standby replica returns `false`, and its admission calls fail fast with
+    /// [`AdmissionError::CoordinatorUnavailable`]. The gRPC layer turns that into
+    /// `UNAVAILABLE` so clients rotate to the replica that does hold the lease.
+    pub fn is_owner(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub async fn admit_client(
@@ -177,6 +204,8 @@ impl AdmissionCoordinator {
     }
 
     pub async fn shutdown(mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.stop_notify.notify_one();
         drop(self.sender);
         let _ = (&mut self.done).await;
     }
@@ -224,49 +253,172 @@ async fn keep_owner_alive(
     mut stop: oneshot::Receiver<()>,
 ) {
     let interval = Duration::from_secs((lease_ttl_s / 3).max(1) as u64);
+    // The lease only counts as lost after a full TTL of failed renewals. A
+    // single dropped connection must not hand the cluster to another replica,
+    // and the owner transaction compares still fence out a stale owner.
+    let max_failures = (lease_ttl_s as u64 / interval.as_secs().max(1)).max(2) as u32;
+    let mut failures = 0_u32;
     loop {
         let mut client = client.clone();
-        let (mut keeper, mut stream) = match client.lease_keep_alive(lease_id).await {
-            Ok(keepalive) => keepalive,
-            Err(_) => {
-                alive.store(false, Ordering::Release);
-                tokio::select! {
-                    _ = &mut stop => return,
-                    _ = sleep(interval) => continue,
+        let renewed = match client.lease_keep_alive(lease_id).await {
+            Ok((mut keeper, mut stream)) => match keeper.keep_alive().await {
+                Ok(()) => {
+                    matches!(stream.message().await, Ok(Some(response)) if response.ttl() > 0)
                 }
-            }
+                Err(_) => false,
+            },
+            Err(_) => false,
         };
-        alive.store(true, Ordering::Release);
+        if renewed {
+            failures = 0;
+        } else {
+            failures += 1;
+            if failures >= max_failures {
+                alive.store(false, Ordering::Release);
+            }
+        }
         tokio::select! {
             _ = &mut stop => return,
             _ = sleep(interval) => {}
-        }
-        if keeper.keep_alive().await.is_err() {
-            alive.store(false, Ordering::Release);
-            continue;
-        }
-        match stream.message().await {
-            Ok(Some(response)) if response.ttl() > 0 => {}
-            _ => {
-                alive.store(false, Ordering::Release);
-                continue;
-            }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_coordinator(
+async fn supervise_coordinator(
     mut client: Client,
     cluster_id: String,
-    owner: OwnerIdentity,
     options: CoordinatorOptions,
     mut receiver: mpsc::Receiver<PendingAdmission>,
     alive: Arc<AtomicBool>,
-    keepalive_stop: oneshot::Sender<()>,
+    stopping: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    mut initial_owner: Option<OwnerIdentity>,
     done: oneshot::Sender<()>,
 ) {
-    while let Some(first) = receiver.recv().await {
+    loop {
+        let owner = match initial_owner.take() {
+            Some(owner) => owner,
+            None => {
+                let Some(owner) = campaign_owner(
+                    &client,
+                    &cluster_id,
+                    options.owner_lease_ttl_s,
+                    &stopping,
+                    &stop_notify,
+                )
+                .await
+                else {
+                    break;
+                };
+                owner
+            }
+        };
+
+        alive.store(true, Ordering::Release);
+        eprintln!("coordinator {cluster_id}: acquired owner lease, serving admission");
+        let (keepalive_stop_tx, keepalive_stop_rx) = oneshot::channel();
+        if options.keep_alive {
+            tokio::spawn(keep_owner_alive(
+                client.clone(),
+                owner.lease_id,
+                options.owner_lease_ttl_s,
+                alive.clone(),
+                keepalive_stop_rx,
+            ));
+        }
+
+        let outcome = serve_owner(
+            &mut client,
+            &cluster_id,
+            &owner,
+            &options,
+            &mut receiver,
+            &alive,
+            &stop_notify,
+        )
+        .await;
+
+        alive.store(false, Ordering::Release);
+        let _ = keepalive_stop_tx.send(());
+        release_owner(&mut client, &owner).await;
+
+        match outcome {
+            OwnerOutcome::Stopped => break,
+            // Yield briefly so a replica that just lost the lease does not win
+            // the very next campaign and thrash the cluster with hand-offs.
+            OwnerOutcome::LostOwnership => {
+                eprintln!("coordinator {cluster_id}: owner lease lost, returning to standby");
+                if wait_or_stop(COORDINATOR_RETRY_MIN, &stop_notify).await {
+                    break;
+                }
+            }
+        }
+    }
+
+    alive.store(false, Ordering::Release);
+    let _ = done.send(());
+}
+
+/// Try to become the owner until the etcd lease is won or shutdown is requested.
+///
+/// A replica that cannot win keeps retrying with capped exponential backoff
+/// instead of exiting. This is what lets every core node run a coordinator and
+/// have the lease holder win.
+async fn campaign_owner(
+    client: &Client,
+    cluster_id: &str,
+    lease_ttl_s: i64,
+    stopping: &AtomicBool,
+    stop_notify: &Notify,
+) -> Option<OwnerIdentity> {
+    let mut backoff = COORDINATOR_RETRY_MIN;
+    loop {
+        if stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        match acquire_owner(client, cluster_id, lease_ttl_s).await {
+            Ok(owner) => return Some(owner),
+            Err(_) => {
+                let jitter = Duration::from_millis(
+                    rand::rng().random_range(0..=COORDINATOR_RETRY_JITTER_MS),
+                );
+                if wait_or_stop(backoff + jitter, stop_notify).await {
+                    return None;
+                }
+                backoff = (backoff * 2).min(COORDINATOR_RETRY_MAX);
+            }
+        }
+    }
+}
+
+enum OwnerOutcome {
+    /// The admission channel closed or the coordinator was asked to shut down.
+    Stopped,
+    /// The owner lease is gone; this replica must campaign again.
+    LostOwnership,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_owner(
+    client: &mut Client,
+    cluster_id: &str,
+    owner: &OwnerIdentity,
+    options: &CoordinatorOptions,
+    receiver: &mut mpsc::Receiver<PendingAdmission>,
+    alive: &AtomicBool,
+    stop_notify: &Notify,
+) -> OwnerOutcome {
+    loop {
+        let first = tokio::select! {
+            request = receiver.recv() => match request {
+                Some(request) => request,
+                None => return OwnerOutcome::Stopped,
+            },
+            _ = stop_notify.notified() => return OwnerOutcome::Stopped,
+            _ = wait_until_lost(alive) => return OwnerOutcome::LostOwnership,
+        };
+
         let mut batch = vec![first];
         let deadline = Instant::now() + options.batch_window;
         let mut channel_closed = false;
@@ -286,16 +438,29 @@ async fn run_coordinator(
             }
         }
 
-        process_batch(&mut client, &cluster_id, &owner, batch, alive.as_ref()).await;
+        process_batch(client, cluster_id, owner, batch, alive).await;
         if channel_closed {
-            break;
+            return OwnerOutcome::Stopped;
+        }
+        if !alive.load(Ordering::Acquire) {
+            return OwnerOutcome::LostOwnership;
         }
     }
+}
 
-    alive.store(false, Ordering::Release);
-    let _ = keepalive_stop.send(());
-    release_owner(&mut client, &owner).await;
-    let _ = done.send(());
+/// Resolves once the keep-alive loop reports that the lease is gone.
+async fn wait_until_lost(alive: &AtomicBool) {
+    while alive.load(Ordering::Acquire) {
+        sleep(OWNER_LIVENESS_POLL).await;
+    }
+}
+
+/// Sleeps for `duration`, returning `true` early when shutdown is requested.
+async fn wait_or_stop(duration: Duration, stop_notify: &Notify) -> bool {
+    tokio::select! {
+        _ = sleep(duration) => false,
+        _ = stop_notify.notified() => true,
+    }
 }
 
 async fn process_batch(

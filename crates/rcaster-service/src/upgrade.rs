@@ -905,7 +905,9 @@ impl UpgradeInner {
                     let versions = self.node_versions().await?;
                     let target_ready = versions.iter().any(|version| {
                         version["caster_id"] == node.caster_id
-                            && version["software_version"] == target_version.as_str()
+                            && version["software_version"]
+                                .as_str()
+                                .is_some_and(|actual| versions_match(actual, target_version))
                             && version["healthy"] == true
                     });
                     let stable = now.saturating_sub(state["updated_at"].as_u64().unwrap_or(now))
@@ -967,8 +969,27 @@ impl UpgradeInner {
                 "ROLLED_BACK" => {
                     operation.nodes[operation.current_node].status =
                         OperationNodeStatus::RolledBack;
-                    operation.status = OperationStatus::Failed;
                     operation.updated_at = now;
+                    // 逆序回滚此前已经升级成功的节点，否则第 N 个节点失败后
+                    // 集群会永久停在「一半新版本、一半旧版本」的混合状态。
+                    let previous = (0..operation.current_node).rev().find(|index| {
+                        matches!(
+                            operation.nodes[*index].status,
+                            OperationNodeStatus::Succeeded | OperationNodeStatus::Applied
+                        )
+                    });
+                    if let Some(index) = previous {
+                        operation.current_node = index;
+                        operation.nodes[index].status = OperationNodeStatus::Commanded;
+                        operation.command_at = Some(now);
+                        let command = self.command(&operation, "rollback")?;
+                        let caster_id = operation.nodes[index].caster_id.clone();
+                        self.put_operation(&operation).await?;
+                        self.put_command(&operation_id, &caster_id, &command)
+                            .await?;
+                        return Ok(());
+                    }
+                    operation.status = OperationStatus::Failed;
                     operation.command_at = None;
                     self.put_operation(&operation).await?;
                     self.delete_commands(&operation_id).await?;
@@ -1574,11 +1595,23 @@ async fn local_command_is_active(
         "/rcaster/{}/runtime/upgrade-states/{operation_id}/{}",
         context.cluster_id, context.caster_id
     );
-    client
-        .get(state_key, None)
-        .await
-        .map(|response| response.kvs().is_empty())
-        .unwrap_or(false)
+    let Ok(response) = client.get(state_key, None).await else {
+        return false;
+    };
+    let Some(existing) = response.kvs().first() else {
+        // 首次执行 apply：该 operation 在本节点还没有任何状态记录。
+        return true;
+    };
+    if action != "rollback" {
+        return false;
+    }
+    // 回滚时本节点必然已写过状态（APPLIED / FAILED）。若沿用「状态键必须为空」的判定，
+    // 回滚命令会被永久忽略，集群就停在混合版本。这里放行「已执行完毕」的终态，
+    // 但不再放行已经回滚过的节点，避免重复触发。
+    serde_json::from_slice::<Value>(existing.value())
+        .ok()
+        .and_then(|state| state["status"].as_str().map(str::to_owned))
+        .is_some_and(|status| matches!(status.as_str(), "APPLIED" | "FAILED"))
 }
 
 async fn stop_or_sleep(stop: &mut oneshot::Receiver<()>, duration: Duration) -> bool {
@@ -1664,6 +1697,24 @@ fn now_timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// 比较「节点上报的版本」与「清单里的目标版本」是否指同一个发布。
+///
+/// 直接字符串相等会在这些常见写法下误判：清单写 `1.2.3` 而二进制上报 `v1.2.3`、
+/// 清单带 `+build7` 而节点上报不带。误判的后果是节点其实已升级，但 `target_ready`
+/// 永假 → 超时 → 触发回滚/半升级。
+fn versions_match(actual: &str, target: &str) -> bool {
+    normalize_version(actual) == normalize_version(target)
+}
+
+fn normalize_version(value: &str) -> &str {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('v')
+        .or_else(|| value.strip_prefix('V'))
+        .unwrap_or(value);
+    value.split('+').next().unwrap_or(value)
 }
 
 fn default_max_unavailable() -> usize {

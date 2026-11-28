@@ -5,7 +5,7 @@ use std::sync::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    io,
+    io::{self, Write as _},
     sync::Arc,
     time::Duration,
     time::SystemTime,
@@ -13,11 +13,17 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use rcaster_core::account::{Mountpoint, MountpointStrConfig, SourceExpectation, User, UserRole};
+use rcaster_core::{
+    account::{
+        Mountpoint, MountpointStrConfig, SourceExpectation, User, UserRole, valid_new_mountpoint,
+        valid_new_username,
+    },
+    ntrip::validate_mountpoint,
+};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     time::timeout,
 };
@@ -32,11 +38,13 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    account_auth::hash_password,
+    account_auth::{
+        PasswordValidationError, hash_password, validate_new_password, validate_upload_password,
+    },
     account_directory::{AccountDirectory, AccountDirectoryError},
     admin_auth::{
-        self, ADMIN_SESSION_COOKIE, ADMIN_SESSION_TTL_S, AdminAuthError, AdminAuthKind,
-        AdminIdentity, LoginLimiter,
+        self, ADMIN_SESSION_COOKIE_HTTP, ADMIN_SESSION_COOKIE_TLS, ADMIN_SESSION_TTL_S,
+        AdminAuthError, AdminAuthKind, AdminIdentity, LoginLimiter, admin_session_cookie,
     },
     audit::{AuditEvent, AuditLog},
     auth::AuthConcurrencyLimiter,
@@ -46,20 +54,29 @@ use crate::{
     health::HealthState,
     hub::MountpointHub,
     maintenance,
+    ntrip_tls::validate_ntrip_tls_material,
     operations::OperationManager,
-    proxy_protocol::{ProxyProtocolConfig, resolve_client_ip},
+    pki_enrollment::{EnrollmentState, list_requests, load_request, replace_request},
+    pki_http::PkiAdminState,
+    pki_revocation::{load_crl, load_node_certificate, revoke_node},
+    pki_rotation::{RotationPhase, begin_rotation, load_rotation_state, transition_rotation},
+    proxy_protocol::{ProxyProtocolConfig, forwarded_client_ip, resolve_client_ip},
     relay::RelayManager,
     relay_grpc::RelayGrpcClient,
     source_claim::SourceAdmissionSummary,
     tls_reload::ReloadableTlsConfig,
     upgrade::UpgradeManager,
-    web_security::websocket_origin_allowed,
+    web_security::{
+        RequestScheme, current_request_scheme, scope_request_scheme,
+        websocket_origin_allowed_for_request,
+    },
 };
 
 #[derive(Clone)]
 pub struct AdminState {
     pub cluster_id: String,
     pub caster_id: String,
+    pub node_role: Option<&'static str>,
     pub token: String,
     pub ready: Arc<HealthState>,
     pub hub: Arc<MountpointHub>,
@@ -70,6 +87,7 @@ pub struct AdminState {
     pub relay_tls: Option<GrpcClientTls>,
     pub upgrades: Option<UpgradeManager>,
     pub proxy_protocol: Option<ProxyProtocolConfig>,
+    pub trusted_http_proxy: Option<ProxyProtocolConfig>,
     pub maintenance_state: Option<std::path::PathBuf>,
     pub listener_tls: Option<ReloadableTlsConfig>,
     pub config_revision_retention: usize,
@@ -78,6 +96,7 @@ pub struct AdminState {
     pub websockets: WebSocketLimiter,
     pub connections: Arc<ConnectionController>,
     pub auth_limiter: AuthConcurrencyLimiter,
+    pub pki_admin: Option<PkiAdminState>,
 }
 
 #[derive(Clone, Default)]
@@ -224,7 +243,14 @@ where
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) if crate::ntrip_server::is_transient_accept_error(&error) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         if !connection_limiter.try_accept() {
             continue;
@@ -249,7 +275,13 @@ where
             };
             let request_id = random_request_id();
             let Ok(response) = REQUEST_ID
-                .scope(request_id, handle(&mut stream, &state, Some(source_ip)))
+                .scope(
+                    request_id,
+                    scope_request_scheme(
+                        RequestScheme::Https,
+                        handle(&mut stream, &state, Some(source_ip)),
+                    ),
+                )
                 .await
             else {
                 return;
@@ -259,11 +291,70 @@ where
     }
 }
 
-async fn handle(
-    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+pub async fn serve_admin_plain_reloadable<F>(
+    listener: TcpListener,
+    state: AdminState,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let connection_limiter = crate::session_limit::ConnectionLimiter::with_accept_rate(64, 64)
+        .expect("valid admin listener budget");
+    let mut shutdown = Box::pin(shutdown);
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) if crate::ntrip_server::is_transient_accept_error(&error) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        if !connection_limiter.try_accept() {
+            continue;
+        }
+        let Some(connection_slot) = connection_limiter.acquire() else {
+            continue;
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _connection_slot = connection_slot;
+            let (mut stream, peer) = accepted;
+            let Ok(source_ip) =
+                resolve_client_ip(&mut stream, peer.ip(), state.proxy_protocol.as_ref()).await
+            else {
+                return;
+            };
+            let request_id = random_request_id();
+            let Ok(response) = REQUEST_ID
+                .scope(
+                    request_id,
+                    scope_request_scheme(
+                        RequestScheme::Http,
+                        handle(&mut stream, &state, Some(source_ip)),
+                    ),
+                )
+                .await
+            else {
+                return;
+            };
+            let _ = stream.write_all(&response).await;
+        });
+    }
+}
+
+async fn handle<S>(
+    stream: &mut S,
     state: &AdminState,
     source_ip: Option<std::net::IpAddr>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let request = match read_admin_request(stream).await {
         Ok(request) => request,
         Err(status) => {
@@ -288,6 +379,13 @@ async fn handle(
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let query = parse_query(query);
     let headers = lines.collect::<Vec<_>>();
+    let source_ip = source_ip.map(|peer_ip| {
+        forwarded_client_ip(
+            peer_ip,
+            header(&headers, "x-forwarded-for"),
+            state.trusted_http_proxy.as_ref(),
+        )
+    });
     if method == "GET" && matches!(path, "/admin" | "/admin/") {
         return Ok(html_response(ADMIN_HTML));
     }
@@ -324,17 +422,11 @@ async fn handle(
             source_ip.map(|ip| ip.to_string()).unwrap_or_default()
         );
         let user_key = format!("user:{username}");
-        let mut retry_after = state
+        if let Some(retry_after) = state
             .login_limiter
             .retry_after_cluster(state.runtime.as_ref(), &ip_key)
-            .await;
-        if retry_after.is_none() {
-            retry_after = state
-                .login_limiter
-                .retry_after_cluster(state.runtime.as_ref(), &user_key)
-                .await;
-        }
-        if let Some(retry_after) = retry_after {
+            .await
+        {
             return Ok(response_with_headers(
                 429,
                 json!({"code":"RATE_LIMITED","message":"too many login attempts"}),
@@ -417,10 +509,7 @@ async fn handle(
                 ));
             }
         };
-        let cookie = format!(
-            "{ADMIN_SESSION_COOKIE}={}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age={ADMIN_SESSION_TTL_S}",
-            issued.cookie_value
-        );
+        let cookie = session_cookie(&issued.cookie_value, ADMIN_SESSION_TTL_S);
         return Ok(response_with_headers(
             200,
             json!({
@@ -441,10 +530,11 @@ async fn handle(
     }) {
         Access::Service
     } else {
+        let cookie_name = admin_session_cookie(current_request_scheme());
         let cookie = header(&headers, "cookie").and_then(|value| {
             value.split(';').find_map(|part| {
                 let (name, value) = part.trim().split_once('=')?;
-                (name == ADMIN_SESSION_COOKIE).then_some(value)
+                (name == cookie_name).then_some(value)
             })
         });
         match admin_auth::authenticate(&state.accounts, bearer, cookie).await {
@@ -470,6 +560,10 @@ async fn handle(
             &["upgrade:write"][..]
         } else if path.starts_with("/admin/v1/operations") {
             &["admin:write", "operations:write"][..]
+        } else if path.starts_with("/admin/v1/pki/issuing-ca/rotate/") {
+            &["cluster:pki_rotate"][..]
+        } else if path.starts_with("/admin/v1/pki/") {
+            &["cluster:pki"][..]
         } else {
             &["admin:write"][..]
         };
@@ -508,6 +602,18 @@ async fn handle(
             403,
             json!({"code":"FORBIDDEN","message":"service token is read-only"}),
         ));
+    }
+    if path.starts_with("/admin/v1/pki/join-requests") {
+        return handle_pki_join_requests(state, &access, method, path, body).await;
+    }
+    if path == "/admin/v1/pki/ntrip-tls/import" {
+        return handle_ntrip_tls_import(state, &access, method, body).await;
+    }
+    if path.starts_with("/admin/v1/pki/nodes/") || path == "/admin/v1/pki/crl" {
+        return handle_pki_node_control(state, &access, method, path, body).await;
+    }
+    if path == "/admin/v1/pki/rotation" || path.starts_with("/admin/v1/pki/issuing-ca/rotate/") {
+        return handle_pki_rotation(state, &access, method, path, body).await;
     }
     if state.runtime.is_none()
         && matches!(method, "POST" | "PATCH")
@@ -683,12 +789,16 @@ async fn handle(
             return Ok(response_with_headers(
                 204,
                 Value::Null,
-                &[(
-                    "Set-Cookie",
-                    format!(
-                        "{ADMIN_SESSION_COOKIE}=; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
+                &[
+                    (
+                        "Set-Cookie",
+                        session_cookie_named(ADMIN_SESSION_COOKIE_HTTP, "", 0),
                     ),
-                )],
+                    (
+                        "Set-Cookie",
+                        session_cookie_named(ADMIN_SESSION_COOKIE_TLS, "", 0),
+                    ),
+                ],
             ));
         }
         if matches!(method, "POST" | "DELETE") && path.starts_with("/admin/v1/api-tokens") {
@@ -846,6 +956,17 @@ async fn handle(
             );
             return Ok(response(202, json!({"status":"accepted"})));
         }
+        if method == "GET" && path == "/admin/v1/near/mountpoint" && state.runtime.is_none() {
+            return Ok(response(
+                200,
+                json!({
+                    "mountpoint": state.near_mountpoint,
+                    "generation": null,
+                    "revision": null,
+                    "mode": "standalone",
+                }),
+            ));
+        }
         let Some(runtime) = &state.runtime else {
             return Ok(response(
                 503,
@@ -941,6 +1062,119 @@ async fn handle(
                 }),
             ));
         }
+        if path == "/admin/v1/near/mountpoint" {
+            let Some(runtime) = &state.runtime else {
+                if method == "GET" {
+                    return Ok(response(
+                        200,
+                        json!({
+                            "mountpoint": state.near_mountpoint,
+                            "generation": null,
+                            "revision": null,
+                            "mode": "standalone",
+                        }),
+                    ));
+                }
+                return Ok(response(
+                    503,
+                    json!({"code":"UNAVAILABLE","message":"cluster runtime unavailable"}),
+                ));
+            };
+            if method == "GET" {
+                let Some(snapshot) = runtime.config_snapshot().await else {
+                    return Ok(response(
+                        503,
+                        json!({"code":"UNAVAILABLE","message":"config unavailable"}),
+                    ));
+                };
+                return Ok(response(
+                    200,
+                    json!({
+                        "mountpoint": snapshot.config.near_mountpoint,
+                        "generation": snapshot.config.generation,
+                        "revision": snapshot.revision,
+                    }),
+                ));
+            }
+            if method == "PUT" {
+                let Ok(body) = serde_json::from_str::<Value>(body) else {
+                    return Ok(response(
+                        400,
+                        json!({"code":"BAD_REQUEST","message":"invalid JSON body"}),
+                    ));
+                };
+                let Some(mountpoint) = body.get("mountpoint").and_then(Value::as_str) else {
+                    return Ok(response(
+                        400,
+                        json!({"code":"BAD_REQUEST","message":"mountpoint is required"}),
+                    ));
+                };
+                if validate_mountpoint(mountpoint).is_err() {
+                    return Ok(response(
+                        400,
+                        json!({"code":"BAD_REQUEST","message":"invalid mountpoint"}),
+                    ));
+                }
+                if state.accounts.snapshot().mountpoint(mountpoint).is_some() {
+                    return Ok(response(
+                        409,
+                        json!({
+                            "code":"MOUNTPOINT_CONFLICT",
+                            "message":"NEAR name conflicts with an existing mountpoint"
+                        }),
+                    ));
+                }
+                let Some(snapshot) = runtime.config_snapshot().await else {
+                    return Ok(response(
+                        503,
+                        json!({"code":"UNAVAILABLE","message":"config unavailable"}),
+                    ));
+                };
+                if snapshot.config.near_mountpoint == mountpoint {
+                    return Ok(response(
+                        200,
+                        json!({
+                            "mountpoint": snapshot.config.near_mountpoint,
+                            "generation": snapshot.config.generation,
+                            "revision": snapshot.revision,
+                            "unchanged": true,
+                        }),
+                    ));
+                }
+                let mut config = snapshot.config;
+                config.generation = config.generation.saturating_add(1);
+                config.near_mountpoint = mountpoint.to_owned();
+                return Ok(match runtime.publish_config(config).await {
+                    Ok(snapshot) => {
+                        audit(
+                            state,
+                            source_ip,
+                            access_actor(&access),
+                            "near.mountpoint.update",
+                            mountpoint,
+                            "success",
+                            json!({
+                                "generation": snapshot.config.generation,
+                                "revision": snapshot.revision,
+                            }),
+                        );
+                        response(
+                            200,
+                            json!({
+                                "mountpoint": snapshot.config.near_mountpoint,
+                                "generation": snapshot.config.generation,
+                                "revision": snapshot.revision,
+                            }),
+                        )
+                    }
+                    Err(error) => response(
+                        409,
+                        json!({"code":"CONFIG_CONFLICT","message":error.to_string()}),
+                    ),
+                });
+            }
+            return Ok(response(405, json!({"code":"METHOD_NOT_ALLOWED"})));
+        }
         if matches!(method, "PUT") && path == "/admin/v1/config"
             || method == "POST" && path == "/admin/v1/config/apply"
         {
@@ -951,6 +1185,7 @@ async fn handle(
                 ));
             };
             if config.schema_version != 1
+                || !config.near_mountpoint_is_valid()
                 || !config.source_health.is_valid()
                 || config.limits.max_source_bitrate_bps == 0
                 || config.limits.max_sources == 0
@@ -1156,7 +1391,10 @@ async fn handle(
                 "cancel"
             };
             let suffix = format!("/{control}");
-            let operation_id = &path["/admin/v1/operations/".len()..path.len() - suffix.len()];
+            let Some(operation_id) = strip_path_segment(path, "/admin/v1/operations/", &suffix)
+            else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             let key = format!(
                 "/rcaster/{}/runtime/operations/{operation_id}",
                 state.cluster_id
@@ -1374,7 +1612,10 @@ async fn handle(
         }
         if method == "POST" && path.starts_with("/admin/v1/streams/") && path.ends_with("/monitor")
         {
-            let mountpoint = &path["/admin/v1/streams/".len()..path.len() - "/monitor".len()];
+            let Some(mountpoint) = strip_path_segment(path, "/admin/v1/streams/", "/monitor")
+            else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             if source(state, mountpoint).await.is_none() {
                 return Ok(response(
                     404,
@@ -1402,7 +1643,10 @@ async fn handle(
             && path.starts_with("/admin/v1/streams/")
             && path.ends_with("/monitor")
         {
-            let mountpoint = &path["/admin/v1/streams/".len()..path.len() - "/monitor".len()];
+            let Some(mountpoint) = strip_path_segment(path, "/admin/v1/streams/", "/monitor")
+            else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             let stopped = state.websockets.cancel_mountpoint(mountpoint);
             audit(
                 state,
@@ -1538,24 +1782,28 @@ async fn handle(
                     json!({"code":"BAD_REQUEST","message":"invalid JSON body"}),
                 ));
             };
-            let Some(user_id) = body.get("user_id").and_then(Value::as_str) else {
-                return Ok(response(
-                    400,
-                    json!({"code":"BAD_REQUEST","message":"user_id is required"}),
-                ));
-            };
             let Some(username) = body.get("username").and_then(Value::as_str) else {
                 return Ok(response(
                     400,
                     json!({"code":"BAD_REQUEST","message":"username is required"}),
                 ));
             };
+            if body.get("user_id").is_some() {
+                return Ok(response(
+                    400,
+                    json!({"code":"BAD_REQUEST","message":"user_id is assigned by the server"}),
+                ));
+            }
+            let user_id = generated_user_id();
             let Some(password) = body.get("password").and_then(Value::as_str) else {
                 return Ok(response(
                     400,
                     json!({"code":"BAD_REQUEST","message":"password is required"}),
                 ));
             };
+            if let Some(error) = validate_new_account(state, username, password) {
+                return Ok(error);
+            }
             let password = password.to_owned();
             let Ok(Ok(password_hash)) =
                 tokio::task::spawn_blocking(move || hash_password(&password)).await
@@ -1579,7 +1827,7 @@ async fn handle(
             let user = User {
                 schema_version: 1,
                 mod_revision: 0,
-                user_id: user_id.to_owned(),
+                user_id: user_id.clone(),
                 username: username.to_owned(),
                 password_hash,
                 auth_version: 1,
@@ -1591,7 +1839,7 @@ async fn handle(
                 web_enabled: body
                     .get("web_enabled")
                     .and_then(Value::as_bool)
-                    .unwrap_or(role == UserRole::Admin),
+                    .unwrap_or(true),
                 role,
                 created_at: now.clone(),
                 updated_at: now,
@@ -1603,11 +1851,11 @@ async fn handle(
                         source_ip,
                         access_actor(&access),
                         "user.create",
-                        user_id,
+                        &user_id,
                         "success",
                         json!({"username": username, "role": role}),
                     );
-                    response(201, json!({"revision": revision}))
+                    response(201, json!({"revision": revision, "user_id": user_id}))
                 }
                 Err(error) => {
                     audit(
@@ -1615,7 +1863,7 @@ async fn handle(
                         source_ip,
                         access_actor(&access),
                         "user.create",
-                        user_id,
+                        &user_id,
                         "failure",
                         json!({"error": error.to_string()}),
                     );
@@ -1662,6 +1910,9 @@ async fn handle(
                 ));
             }
             if let Some(password) = body.get("password").and_then(Value::as_str) {
+                if let Err(error) = validate_new_password(&current.username, password) {
+                    return Ok(password_error_response(error));
+                }
                 let password = password.to_owned();
                 let Ok(Ok(password_hash)) =
                     tokio::task::spawn_blocking(move || hash_password(&password)).await
@@ -1781,17 +2032,47 @@ async fn handle(
                     json!({"code":"BAD_REQUEST","message":"mountpoint is required"}),
                 ));
             };
-            let Some(owner_user_id) = body.get("owner_user_id").and_then(Value::as_str) else {
+            if !valid_new_mountpoint(mountpoint) {
                 return Ok(response(
                     400,
-                    json!({"code":"BAD_REQUEST","message":"owner_user_id is required"}),
+                    json!({
+                        "code": "MOUNTPOINT_INVALID",
+                        "message": "mountpoint must be 3-64 ASCII letters or digits"
+                    }),
                 ));
+            }
+            if state.accounts.snapshot().mountpoint(mountpoint).is_some() {
+                return Ok(response(
+                    409,
+                    json!({
+                        "code": "MOUNTPOINT_TAKEN",
+                        "message": "mountpoint already exists"
+                    }),
+                ));
+            }
+            let owner_user_id = match resolve_owner_user_id(state, &body) {
+                Ok(owner) => owner,
+                Err(error) => return Ok(error),
             };
             let upload_password = body
                 .get("ntrip1_upload_password")
                 .and_then(Value::as_str)
                 .filter(|password| !password.is_empty())
                 .map(str::to_owned);
+            if upload_password.is_none() {
+                return Ok(response(
+                    400,
+                    json!({
+                        "code": "MOUNTPOINT_PASSWORD_REQUIRED",
+                        "message": "an NTRIP 1 upload password is required"
+                    }),
+                ));
+            }
+            if let Some(password) = upload_password.as_deref()
+                && let Err(error) = validate_upload_password(password)
+            {
+                return Ok(password_error_response(error));
+            }
             let ntrip1_upload_password_hash = match upload_password {
                 Some(password) => {
                     let Ok(Ok(hash)) =
@@ -1844,11 +2125,12 @@ async fn handle(
                     json!({"code":"BAD_REQUEST","message":"invalid STR fields"}),
                 ));
             };
+            let owner_user_id_for_audit = owner_user_id.clone();
             let mountpoint = Mountpoint {
                 schema_version: 1,
                 mod_revision: 0,
                 mountpoint: mountpoint_name.clone(),
-                owner_user_id: owner_user_id.to_owned(),
+                owner_user_id,
                 enabled: body.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 ntrip1_upload_password_hash,
                 advertise: body
@@ -1876,7 +2158,7 @@ async fn handle(
                         "mountpoint.create",
                         &mountpoint_name,
                         "success",
-                        json!({"owner_user_id": owner_user_id}),
+                        json!({"owner_user_id": owner_user_id_for_audit}),
                     );
                     response(201, json!({"revision": revision}))
                 }
@@ -1932,8 +2214,12 @@ async fn handle(
                     json!({"code":"BAD_REQUEST","message":"mountpoint cannot be renamed"}),
                 ));
             }
-            if let Some(owner_user_id) = body.get("owner_user_id").and_then(Value::as_str) {
-                updated.owner_user_id = owner_user_id.to_owned();
+            if body.get("owner_user_id").is_some() || body.get("owner_username").is_some() {
+                let owner_user_id = match resolve_owner_user_id(state, &body) {
+                    Ok(owner) => owner,
+                    Err(error) => return Ok(error),
+                };
+                updated.owner_user_id = owner_user_id;
             }
             if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
                 updated.enabled = enabled;
@@ -2001,6 +2287,9 @@ async fn handle(
                 .and_then(Value::as_str)
                 .filter(|password| !password.is_empty())
             {
+                if let Err(error) = validate_upload_password(password) {
+                    return Ok(password_error_response(error));
+                }
                 let password = password.to_owned();
                 let Ok(Ok(hash)) =
                     tokio::task::spawn_blocking(move || hash_password(&password)).await
@@ -2017,6 +2306,15 @@ async fn handle(
                 .is_some_and(Value::is_null)
             {
                 updated.ntrip1_upload_password_hash = None;
+            }
+            if updated.owner_user_id.is_none() && updated.ntrip1_upload_password_hash.is_none() {
+                return Ok(response(
+                    400,
+                    json!({
+                        "code": "SOURCE_AUTH_REQUIRED",
+                        "message": "choose an owner account or set an NTRIP 1 password"
+                    }),
+                ));
             }
             updated.updated_at = now_timestamp();
             return Ok(
@@ -2397,8 +2695,10 @@ async fn handle(
                 );
             }
             json!({
+                "mode": if state.runtime.is_some() { "cluster" } else { "standalone" },
                 "cluster_id": state.cluster_id,
                 "caster_id": state.caster_id,
+                "node_role": state.node_role,
                 "ready": state.ready.is_ready(),
                 "local_active_sources": local_sources.len(),
                 "cluster_active_sources": cluster_sources.len(),
@@ -2419,22 +2719,87 @@ async fn handle(
                 None => Value::Array(Vec::new()),
             },
         }),
-        "/admin/v1/near" => json!({
-            "enabled": state.near_mountpoint.is_some(),
-            "mountpoint": state.near_mountpoint,
-        }),
+        "/admin/v1/near" => {
+            let enabled = state.near_mountpoint.is_some();
+            let mountpoint = match &state.runtime {
+                Some(runtime) => match runtime.config_snapshot().await {
+                    Some(snapshot) => Some(snapshot.config.near_mountpoint),
+                    None => {
+                        return Ok(response(
+                            503,
+                            json!({"code":"UNAVAILABLE","message":"config unavailable"}),
+                        ));
+                    }
+                },
+                None => state.near_mountpoint.clone(),
+            };
+            json!({
+                "enabled": enabled,
+                "mountpoint": mountpoint,
+            })
+        }
+        "/admin/v1/near/mountpoint" => {
+            let Some(runtime) = &state.runtime else {
+                return Ok(response(
+                    200,
+                    json!({
+                        "mountpoint": state.near_mountpoint,
+                        "generation": null,
+                        "revision": null,
+                        "mode": "standalone",
+                    }),
+                ));
+            };
+            let Some(snapshot) = runtime.config_snapshot().await else {
+                return Ok(response(
+                    503,
+                    json!({"code":"UNAVAILABLE","message":"config unavailable"}),
+                ));
+            };
+            json!({
+                "mountpoint": snapshot.config.near_mountpoint,
+                "generation": snapshot.config.generation,
+                "revision": snapshot.revision,
+            })
+        }
         "/admin/v1/maintenance" => json!({
             "caster_id": state.caster_id,
             "maintenance": state.ready.is_maintenance(),
             "ready": state.ready.is_ready(),
         }),
         "/admin/v1/near/clients" => {
-            let Some(mountpoint) = state.near_mountpoint.as_deref() else {
-                return Ok(response(200, json!({"clients": []})));
-            };
+            if state.near_mountpoint.is_none() {
+                let mountpoint = match &state.runtime {
+                    Some(runtime) => match runtime.config_snapshot().await {
+                        Some(snapshot) => Some(snapshot.config.near_mountpoint),
+                        None => None,
+                    },
+                    None => None,
+                };
+                return Ok(response(
+                    200,
+                    json!({
+                        "mountpoint": mountpoint,
+                        "clients": [],
+                    }),
+                ));
+            }
             let Some(runtime) = &state.runtime else {
-                return Ok(response(200, json!({"clients": []})));
+                return Ok(response(
+                    200,
+                    json!({
+                        "mountpoint": state.near_mountpoint,
+                        "clients": [],
+                    }),
+                ));
             };
+            let Some(snapshot) = runtime.config_snapshot().await else {
+                return Ok(response(
+                    503,
+                    json!({"code":"UNAVAILABLE","message":"config unavailable"}),
+                ));
+            };
+            let mountpoint = snapshot.config.near_mountpoint;
             match runtime.sessions().await {
                 Ok(sessions) => json!({
                     "mountpoint": mountpoint,
@@ -2451,12 +2816,8 @@ async fn handle(
                 }
             }
         }
-        "/admin/v1/users" => json!({
-            "users": state.accounts.snapshot().users().map(user_view).collect::<Vec<_>>(),
-        }),
-        "/admin/v1/mountpoints" => json!({
-            "mountpoints": state.accounts.snapshot().mountpoints().map(mountpoint_view).collect::<Vec<_>>(),
-        }),
+        "/admin/v1/users" => users_json(state, &query).await,
+        "/admin/v1/mountpoints" => mountpoints_json(state, &query).await,
         "/admin/v1/blacklist" => json!({
             "rules": match &state.runtime {
                 Some(runtime) => serde_json::to_value(runtime.blacklist_rules().await).unwrap_or(Value::Array(Vec::new())),
@@ -2660,7 +3021,9 @@ async fn handle(
             })
         }
         path if path.starts_with("/admin/v1/users/") && path.ends_with("/sessions") => {
-            let user_id = &path["/admin/v1/users/".len()..path.len() - "/sessions".len()];
+            let Some(user_id) = strip_path_segment(path, "/admin/v1/users/", "/sessions") else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             let Some(runtime) = &state.runtime else {
                 return Ok(response(
                     503,
@@ -2686,7 +3049,7 @@ async fn handle(
             let user_id = &path["/admin/v1/users/".len()..];
             let accounts = state.accounts.snapshot();
             match accounts.user_by_id(user_id) {
-                Some(user) => json!({"user": user_view(user)}),
+                Some(user) => json!({"user": user_view(user, None)}),
                 None => {
                     return Ok(response(
                         404,
@@ -2699,7 +3062,9 @@ async fn handle(
             let mountpoint = &path["/admin/v1/mountpoints/".len()..];
             let accounts = state.accounts.snapshot();
             match accounts.mountpoint(mountpoint) {
-                Some(mountpoint) => json!({"mountpoint": mountpoint_view(mountpoint)}),
+                Some(mountpoint) => json!({
+                    "mountpoint": mountpoint_view(mountpoint, &accounts, None, None),
+                }),
                 None => {
                     return Ok(response(
                         404,
@@ -2721,7 +3086,10 @@ async fn handle(
             }
         }
         path if path.starts_with("/admin/v1/streams/") && path.ends_with("/summary") => {
-            let mountpoint = &path["/admin/v1/streams/".len()..path.len() - "/summary".len()];
+            let Some(mountpoint) = strip_path_segment(path, "/admin/v1/streams/", "/summary")
+            else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             match stream_summary(state, mountpoint).await {
                 Some(summary) => summary,
                 None => {
@@ -2733,7 +3101,10 @@ async fn handle(
             }
         }
         path if path.starts_with("/admin/v1/streams/") && path.ends_with("/history") => {
-            let mountpoint = &path["/admin/v1/streams/".len()..path.len() - "/history".len()];
+            let Some(mountpoint) = strip_path_segment(path, "/admin/v1/streams/", "/history")
+            else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             if source(state, mountpoint).await.is_none() {
                 return Ok(response(
                     404,
@@ -2751,7 +3122,9 @@ async fn handle(
             })
         }
         path if path.starts_with("/admin/v1/sources/") && path.ends_with("/health") => {
-            let mountpoint = &path["/admin/v1/sources/".len()..path.len() - "/health".len()];
+            let Some(mountpoint) = strip_path_segment(path, "/admin/v1/sources/", "/health") else {
+                return Ok(response(404, json!({"code":"NOT_FOUND"})));
+            };
             if let Some(profile) = state.hub.source_profile(mountpoint) {
                 let health = state.hub.source_health(mountpoint);
                 json!({
@@ -2788,12 +3161,13 @@ async fn handle(
                         json!({"code":"UNAVAILABLE","message":"remote health unavailable"}),
                     ));
                 };
-                let mut client = match RelayGrpcClient::connect_mtls(
-                    format!("https://{}", route.relay_endpoint),
-                    tls,
-                )
-                .await
-                {
+                let endpoint = format!("https://{}", route.relay_endpoint);
+                let mut tls = tls;
+                if tls.server_name.is_empty() || tls.server_name == "target-derived-by-caller" {
+                    tls.server_name = endpoint_server_name(&endpoint)
+                        .unwrap_or_else(|| route.relay_endpoint.clone());
+                }
+                let mut client = match RelayGrpcClient::connect_mtls(endpoint, tls).await {
                     Ok(client) => client,
                     Err(_) => {
                         return Ok(response(
@@ -2833,13 +3207,20 @@ async fn handle(
     Ok(response(200, value))
 }
 
-async fn serve_admin_websocket(
-    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+async fn serve_admin_websocket<S>(
+    stream: &mut S,
     state: &AdminState,
     headers: &[&str],
     query: &BTreeMap<&str, &str>,
-) -> io::Result<Vec<u8>> {
-    if !websocket_origin_allowed(headers) {
+) -> io::Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !websocket_origin_allowed_for_request(
+        headers,
+        current_request_scheme(),
+        state.trusted_http_proxy.is_some(),
+    ) {
         return Ok(response(
             403,
             json!({"code":"FORBIDDEN","message":"WebSocket origin mismatch"}),
@@ -2854,10 +3235,11 @@ async fn serve_admin_websocket(
     }) {
         Access::Service
     } else {
+        let cookie_name = admin_session_cookie(current_request_scheme());
         let cookie = header(headers, "cookie").and_then(|value| {
             value.split(';').find_map(|part| {
                 let (name, value) = part.trim().split_once('=')?;
-                (name == ADMIN_SESSION_COOKIE).then_some(value)
+                (name == cookie_name).then_some(value)
             })
         });
         match admin_auth::authenticate(&state.accounts, bearer, cookie).await {
@@ -3033,9 +3415,10 @@ async fn serve_admin_websocket(
 const ADMIN_MAX_HEAD_BYTES: usize = 16 * 1024;
 const ADMIN_MAX_BODY_BYTES: usize = 64 * 1024;
 
-async fn read_admin_request(
-    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-) -> Result<Vec<u8>, u16> {
+async fn read_admin_request<S>(stream: &mut S) -> Result<Vec<u8>, u16>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     timeout(Duration::from_secs(5), async {
         let mut request = Vec::new();
         let mut chunk = [0_u8; 4096];
@@ -3142,7 +3525,60 @@ fn observation_view(observation: &rcaster_core::protocol::GnssObservation) -> Va
     })
 }
 
-fn user_view(user: &rcaster_core::account::User) -> Value {
+#[derive(Clone, Default)]
+struct UserOnlineState {
+    session_count: usize,
+    started_at: Option<u64>,
+    client_ips: BTreeSet<String>,
+}
+
+fn merge_user_online(
+    online: &mut BTreeMap<String, UserOnlineState>,
+    user_id: &str,
+    started_at: Option<u64>,
+    client_ip: Option<&str>,
+) {
+    let state = online.entry(user_id.to_owned()).or_default();
+    state.session_count = state.session_count.saturating_add(1);
+    state.started_at = match (state.started_at, started_at) {
+        (Some(current), Some(candidate)) => Some(current.min(candidate)),
+        (None, candidate) => candidate,
+        (current, None) => current,
+    };
+    if let Some(client_ip) = client_ip.filter(|value| !value.is_empty()) {
+        state.client_ips.insert(client_ip.to_owned());
+    }
+}
+
+async fn user_online_states(state: &AdminState) -> BTreeMap<String, UserOnlineState> {
+    let mut online = BTreeMap::new();
+    if let Some(runtime) = &state.runtime {
+        if let Ok(sessions) = runtime.sessions().await {
+            for session in sessions {
+                merge_user_online(
+                    &mut online,
+                    &session.user_id,
+                    session.started_at.parse::<u64>().ok(),
+                    session.client_ip.as_deref(),
+                );
+            }
+        }
+    } else {
+        for session in state.connections.sessions() {
+            merge_user_online(
+                &mut online,
+                &session.user_id,
+                Some(session.started_at),
+                Some(&session.client_ip),
+            );
+        }
+    }
+    online
+}
+
+fn user_view(user: &rcaster_core::account::User, online: Option<&UserOnlineState>) -> Value {
+    let online = online.cloned().unwrap_or_default();
+    let now = now_timestamp().parse::<u64>().unwrap_or_default();
     json!({
         "user_id": user.user_id,
         "username": user.username,
@@ -3154,13 +3590,155 @@ fn user_view(user: &rcaster_core::account::User) -> Value {
         "role": user.role,
         "created_at": user.created_at,
         "updated_at": user.updated_at,
+        "online": online.session_count > 0,
+        "online_since": online.started_at,
+        "online_seconds": online.started_at.map(|started_at| now.saturating_sub(started_at)),
+        "online_ips": online.client_ips.into_iter().collect::<Vec<_>>(),
+        "online_session_count": online.session_count,
     })
 }
 
-fn mountpoint_view(mountpoint: &rcaster_core::account::Mountpoint) -> Value {
+async fn users_json(state: &AdminState, query: &BTreeMap<&str, &str>) -> Value {
+    let snapshot = state.accounts.snapshot();
+    let online = user_online_states(state).await;
+    let search = query
+        .get("search")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let mut users = snapshot
+        .users()
+        .filter(|user| {
+            search.as_deref().is_none_or(|search| {
+                user.username.to_ascii_lowercase().contains(search)
+                    || user.user_id.to_ascii_lowercase().contains(search)
+            })
+        })
+        .collect::<Vec<_>>();
+    users.sort_by(|left, right| {
+        let left_online = online.contains_key(&left.user_id);
+        let right_online = online.contains_key(&right.user_id);
+        right_online
+            .cmp(&left_online)
+            .then_with(|| {
+                left.username
+                    .to_ascii_lowercase()
+                    .cmp(&right.username.to_ascii_lowercase())
+            })
+            .then_with(|| left.user_id.cmp(&right.user_id))
+    });
+    let page_size = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, 500);
+    let total = users.len();
+    let total_pages = total.max(1).div_ceil(page_size);
+    let requested_page = query
+        .get("page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page = requested_page.min(total_pages);
+    let offset = (page - 1) * page_size;
+    let users = users
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
+        .map(|user| user_view(user, online.get(&user.user_id)))
+        .collect::<Vec<_>>();
+    json!({
+        "users": users,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "search": query.get("search").copied().unwrap_or_default(),
+    })
+}
+
+async fn mountpoints_json(state: &AdminState, query: &BTreeMap<&str, &str>) -> Value {
+    let snapshot = state.accounts.snapshot();
+    let online_nodes = active_source_nodes(state).await;
+    let connections = source_connection_metadata(state, &snapshot).await;
+    let search = query
+        .get("search")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let mut mountpoints = snapshot
+        .mountpoints()
+        .filter(|mountpoint| {
+            search.as_deref().is_none_or(|search| {
+                mountpoint.mountpoint.to_ascii_lowercase().contains(search)
+                    || mountpoint_owner_username(&snapshot, &mountpoint.mountpoint)
+                        .is_some_and(|owner| owner.to_ascii_lowercase().contains(search))
+            })
+        })
+        .collect::<Vec<_>>();
+    mountpoints.sort_by(|left, right| {
+        left.mountpoint
+            .to_ascii_lowercase()
+            .cmp(&right.mountpoint.to_ascii_lowercase())
+    });
+    let page_size = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, 500);
+    let total = mountpoints.len();
+    let total_pages = total.max(1).div_ceil(page_size);
+    let requested_page = query
+        .get("page")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let page = requested_page.min(total_pages);
+    let offset = (page - 1) * page_size;
+    let mountpoints = mountpoints
+        .into_iter()
+        .skip(offset)
+        .take(page_size)
+        .map(|mountpoint| {
+            mountpoint_view(
+                mountpoint,
+                &snapshot,
+                online_nodes.get(&mountpoint.mountpoint).map(String::as_str),
+                connections.get(&mountpoint.mountpoint),
+            )
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "mountpoints": mountpoints,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+    })
+}
+
+fn mountpoint_view(
+    mountpoint: &rcaster_core::account::Mountpoint,
+    accounts: &rcaster_core::account::AccountSnapshot,
+    online_caster_id: Option<&str>,
+    connection: Option<&SourceConnectionMetadata>,
+) -> Value {
+    let owner_username = mountpoint
+        .owner_user_id
+        .as_deref()
+        .and_then(|user_id| accounts.user_by_id(user_id))
+        .or_else(|| accounts.user_by_username("admin"))
+        .map(|user| user.username.clone());
     json!({
         "mountpoint": mountpoint.mountpoint,
         "owner_user_id": mountpoint.owner_user_id,
+        "owner_username": owner_username,
+        "online": online_caster_id.is_some(),
+        "caster_id": online_caster_id
+            .map(str::to_owned)
+            .or_else(|| connection.and_then(|state| state.caster_id.clone())),
+        "connected_at": connection.and_then(|state| state.connected_at.clone()),
+        "source_ip": connection.and_then(|state| state.source_ip.clone()),
+        "software": connection.and_then(|state| state.software.clone()),
+        "has_ntrip1_password": mountpoint.ntrip1_upload_password_hash.is_some(),
         "mod_revision": mountpoint.mod_revision,
         "enabled": mountpoint.enabled,
         "advertise": mountpoint.advertise,
@@ -3182,6 +3760,119 @@ fn parse_optional_number(body: &Value, key: &str) -> Result<Option<f64>, ()> {
     }
 }
 
+fn generated_user_id() -> String {
+    let bytes = rand::random::<[u8; 16]>();
+    let encoded = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("u_{encoded}")
+}
+
+fn validate_new_account(state: &AdminState, username: &str, password: &str) -> Option<Vec<u8>> {
+    if !valid_new_username(username) {
+        return Some(response(
+            400,
+            json!({
+                "code": "USERNAME_INVALID",
+                "message": "username must be 3-32 ASCII letters or digits and start with a letter"
+            }),
+        ));
+    }
+    if state
+        .accounts
+        .snapshot()
+        .users()
+        .any(|user| user.username.eq_ignore_ascii_case(username))
+    {
+        return Some(response(
+            400,
+            json!({"code":"USERNAME_TAKEN","message":"username already exists"}),
+        ));
+    }
+    validate_new_password(username, password)
+        .err()
+        .map(password_error_response)
+}
+
+fn password_error_response(error: PasswordValidationError) -> Vec<u8> {
+    let (code, message) = match error {
+        PasswordValidationError::Length => (
+            "PASSWORD_LENGTH_INVALID",
+            "password must be 4 to 64 printable ASCII characters",
+        ),
+        PasswordValidationError::Characters => (
+            "PASSWORD_INVALID_CHARACTERS",
+            "password cannot contain spaces or colons",
+        ),
+        PasswordValidationError::Weak => (
+            "PASSWORD_WEAK",
+            "password is too weak or predictable; use numbers only or a stronger password",
+        ),
+    };
+    response(400, json!({"code": code, "message": message}))
+}
+
+fn resolve_owner_user_id(state: &AdminState, body: &Value) -> Result<Option<String>, Vec<u8>> {
+    let by_id = body.get("owner_user_id").and_then(Value::as_str);
+    let by_name = body.get("owner_username").and_then(Value::as_str);
+    if by_id.is_some() && by_name.is_some() {
+        return Err(response(
+            400,
+            json!({
+                "code": "OWNER_AMBIGUOUS",
+                "message": "provide owner_username or owner_user_id, not both"
+            }),
+        ));
+    }
+    if let Some(username) = by_name {
+        let snapshot = state.accounts.snapshot();
+        let user = snapshot
+            .users()
+            .find(|user| user.enabled && user.username.eq_ignore_ascii_case(username))
+            .ok_or_else(|| {
+                response(
+                    400,
+                    json!({"code":"OWNER_NOT_FOUND","message":"owner username does not exist"}),
+                )
+            })?;
+        return Ok(Some(user.user_id.clone()));
+    }
+    if let Some(user_id) = by_id {
+        if state
+            .accounts
+            .snapshot()
+            .user_by_id(user_id)
+            .is_none_or(|user| !user.enabled)
+        {
+            return Err(response(
+                400,
+                json!({"code":"OWNER_NOT_FOUND","message":"owner user does not exist"}),
+            ));
+        }
+        return Ok(Some(user_id.to_owned()));
+    }
+    let snapshot = state.accounts.snapshot();
+    let admin = snapshot
+        .users()
+        .find(|user| user.enabled && user.role == UserRole::Admin && user.username == "admin")
+        .or_else(|| {
+            snapshot
+                .users()
+                .find(|user| user.enabled && user.role == UserRole::Admin)
+        })
+        .ok_or_else(|| {
+            response(
+                400,
+                json!({
+                    "code": "ADMIN_OWNER_MISSING",
+                    "message": "no enabled administrator is available as the default owner"
+                }),
+            )
+        })?;
+    Ok(Some(admin.user_id.clone()))
+}
+
 fn parse_optional_str_fields(body: &Value) -> Result<Option<MountpointStrConfig>, ()> {
     match body.get("str_fields") {
         None | Some(Value::Null) => Ok(None),
@@ -3189,6 +3880,12 @@ fn parse_optional_str_fields(body: &Value) -> Result<Option<MountpointStrConfig>
             .map(Some)
             .map_err(|_| ()),
     }
+}
+
+fn strip_path_segment<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix)?
+        .strip_suffix(suffix)
+        .filter(|segment| !segment.is_empty())
 }
 
 fn account_error_response(error: AccountDirectoryError) -> Vec<u8> {
@@ -3227,9 +3924,18 @@ async fn standalone_account_write(
 ) -> Option<Vec<u8>> {
     if method == "POST" && path == "/admin/v1/users" {
         let body = serde_json::from_str::<Value>(body).ok()?;
-        let user_id = body.get("user_id")?.as_str()?.to_owned();
+        if body.get("user_id").is_some() {
+            return Some(response(
+                400,
+                json!({"code":"BAD_REQUEST","message":"user_id is assigned by the server"}),
+            ));
+        }
+        let user_id = generated_user_id();
         let username = body.get("username")?.as_str()?.to_owned();
         let password = body.get("password")?.as_str()?.to_owned();
+        if let Some(error) = validate_new_account(state, &username, &password) {
+            return Some(error);
+        }
         let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
             .await
             .ok()?
@@ -3260,7 +3966,7 @@ async fn standalone_account_write(
             web_enabled: body
                 .get("web_enabled")
                 .and_then(Value::as_bool)
-                .unwrap_or(role == UserRole::Admin),
+                .unwrap_or(true),
             role,
             created_at: now.clone(),
             updated_at: now,
@@ -3276,7 +3982,7 @@ async fn standalone_account_write(
                     "success",
                     json!({"username": body["username"]}),
                 );
-                response(201, json!({"revision": revision}))
+                response(201, json!({"revision": revision, "user_id": user_id}))
             }
             Err(error) => {
                 audit(
@@ -3314,6 +4020,9 @@ async fn standalone_account_write(
             ));
         }
         if let Some(password) = body.get("password").and_then(Value::as_str) {
+            if let Err(error) = validate_new_password(&current.username, password) {
+                return Some(password_error_response(error));
+            }
             let password = password.to_owned();
             let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
                 .await
@@ -3433,20 +4142,61 @@ async fn standalone_account_write(
     if method == "POST" && path == "/admin/v1/mountpoints" {
         let body = serde_json::from_str::<Value>(body).ok()?;
         let mountpoint_name = body.get("mountpoint")?.as_str()?.to_owned();
-        let owner_user_id = body.get("owner_user_id")?.as_str()?.to_owned();
-        let ntrip1_upload_password_hash =
-            match body.get("ntrip1_upload_password").and_then(Value::as_str) {
-                Some(password) if !password.is_empty() => {
-                    let password = password.to_owned();
-                    Some(
-                        tokio::task::spawn_blocking(move || hash_password(&password))
-                            .await
-                            .ok()?
-                            .ok()?,
-                    )
-                }
-                _ => None,
-            };
+        if !valid_new_mountpoint(&mountpoint_name) {
+            return Some(response(
+                400,
+                json!({
+                    "code": "MOUNTPOINT_INVALID",
+                    "message": "mountpoint must be 3-64 ASCII letters or digits"
+                }),
+            ));
+        }
+        if state
+            .accounts
+            .snapshot()
+            .mountpoint(&mountpoint_name)
+            .is_some()
+        {
+            return Some(response(
+                409,
+                json!({
+                    "code": "MOUNTPOINT_TAKEN",
+                    "message": "mountpoint already exists"
+                }),
+            ));
+        }
+        let owner_user_id = match resolve_owner_user_id(state, &body) {
+            Ok(owner) => owner,
+            Err(error) => return Some(error),
+        };
+        let upload_password = body
+            .get("ntrip1_upload_password")
+            .and_then(Value::as_str)
+            .filter(|password| !password.is_empty())
+            .map(str::to_owned);
+        if upload_password.is_none() {
+            return Some(response(
+                400,
+                json!({
+                    "code": "MOUNTPOINT_PASSWORD_REQUIRED",
+                    "message": "an NTRIP 1 upload password is required"
+                }),
+            ));
+        }
+        if let Some(password) = upload_password.as_deref()
+            && let Err(error) = validate_upload_password(password)
+        {
+            return Some(password_error_response(error));
+        }
+        let ntrip1_upload_password_hash = match upload_password {
+            Some(password) => Some(
+                tokio::task::spawn_blocking(move || hash_password(&password))
+                    .await
+                    .ok()?
+                    .ok()?,
+            ),
+            _ => None,
+        };
         let now = now_timestamp();
         let mountpoint = Mountpoint {
             schema_version: 1,
@@ -3533,8 +4283,11 @@ async fn standalone_account_write(
                 json!({"code":"BAD_REQUEST","message":"mountpoint cannot be renamed"}),
             ));
         }
-        if let Some(owner) = body.get("owner_user_id").and_then(Value::as_str) {
-            updated.owner_user_id = owner.to_owned();
+        if body.get("owner_user_id").is_some() || body.get("owner_username").is_some() {
+            updated.owner_user_id = match resolve_owner_user_id(state, &body) {
+                Ok(owner) => owner,
+                Err(error) => return Some(error),
+            };
         }
         if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
             updated.enabled = enabled;
@@ -3601,6 +4354,9 @@ async fn standalone_account_write(
             .and_then(Value::as_str)
             .filter(|password| !password.is_empty())
         {
+            if let Err(error) = validate_upload_password(password) {
+                return Some(password_error_response(error));
+            }
             let password = password.to_owned();
             let Ok(Ok(hash)) = tokio::task::spawn_blocking(move || hash_password(&password)).await
             else {
@@ -3616,6 +4372,15 @@ async fn standalone_account_write(
             .is_some_and(Value::is_null)
         {
             updated.ntrip1_upload_password_hash = None;
+        }
+        if updated.owner_user_id.is_none() && updated.ntrip1_upload_password_hash.is_none() {
+            return Some(response(
+                400,
+                json!({
+                    "code": "SOURCE_AUTH_REQUIRED",
+                    "message": "choose an owner account or set an NTRIP 1 password"
+                }),
+            ));
         }
         updated.updated_at = now_timestamp();
         return Some(
@@ -3808,6 +4573,97 @@ struct SourceEntry {
     caster_id: String,
     region: Option<String>,
     admission: Option<SourceAdmissionSummary>,
+    owner_username: Option<String>,
+    source_ip: Option<String>,
+    software: Option<String>,
+    ntrip_version: Option<String>,
+    connected_at: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct SourceConnectionMetadata {
+    owner_username: Option<String>,
+    caster_id: Option<String>,
+    source_ip: Option<String>,
+    software: Option<String>,
+    ntrip_version: Option<String>,
+    connected_at: Option<String>,
+}
+
+fn mountpoint_owner_username(
+    accounts: &rcaster_core::account::AccountSnapshot,
+    mountpoint: &str,
+) -> Option<String> {
+    let owner_user_id = accounts
+        .mountpoint(mountpoint)
+        .and_then(|mountpoint| mountpoint.owner_user_id.as_deref());
+    owner_user_id
+        .and_then(|user_id| accounts.user_by_id(user_id))
+        .or_else(|| accounts.user_by_username("admin"))
+        .map(|user| user.username.clone())
+}
+
+async fn source_connection_metadata(
+    state: &AdminState,
+    accounts: &rcaster_core::account::AccountSnapshot,
+) -> BTreeMap<String, SourceConnectionMetadata> {
+    let mut metadata = BTreeMap::new();
+    if let Some(runtime) = &state.runtime
+        && let Ok(sessions) = runtime.sessions().await
+    {
+        for session in sessions
+            .into_iter()
+            .filter(|session| matches!(session.session_type, crate::admission::SessionType::Source))
+        {
+            metadata.insert(
+                session.mountpoint.clone(),
+                SourceConnectionMetadata {
+                    owner_username: mountpoint_owner_username(accounts, &session.mountpoint),
+                    caster_id: Some(session.caster_id),
+                    source_ip: session.client_ip,
+                    software: session.software,
+                    ntrip_version: session.ntrip_version,
+                    connected_at: Some(session.started_at),
+                },
+            );
+        }
+    }
+    for session in state
+        .connections
+        .sessions()
+        .into_iter()
+        .filter(|session| session.session_type == "source")
+    {
+        metadata.insert(
+            session.mountpoint.clone(),
+            SourceConnectionMetadata {
+                owner_username: mountpoint_owner_username(accounts, &session.mountpoint),
+                caster_id: Some(state.caster_id.clone()),
+                source_ip: Some(session.client_ip),
+                software: session.software,
+                ntrip_version: Some(session.ntrip_version),
+                connected_at: Some(session.started_at.to_string()),
+            },
+        );
+    }
+    metadata
+}
+
+async fn active_source_nodes(state: &AdminState) -> BTreeMap<String, String> {
+    let mut nodes = state
+        .hub
+        .active_sources()
+        .into_iter()
+        .map(|mountpoint| (mountpoint, state.caster_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if let Some(runtime) = &state.runtime {
+        for record in runtime.sourcetable_records().await {
+            if let Some(route) = runtime.source_route(&record.mountpoint).await {
+                nodes.insert(record.mountpoint, route.caster_id);
+            }
+        }
+    }
+    nodes
 }
 
 async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Value, &'static str> {
@@ -3841,6 +4697,15 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
         Some("false") => Some(false),
         Some(_) => return Err("invalid expected_format_mismatch"),
     };
+    let mountpoint_search = query
+        .get("mountpoint")
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    if mountpoint_search.as_deref().is_some_and(|value| {
+        value.len() > 64 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return Err("invalid mountpoint search");
+    }
     let msm_version = query
         .get("msm_version")
         .map(|value| value.parse::<u8>())
@@ -3850,6 +4715,7 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
         return Err("msm_version must be between 1 and 7");
     }
     let accounts = state.accounts.snapshot();
+    let connection_metadata = source_connection_metadata(state, &accounts).await;
     let mut entries = state
         .hub
         .sourcetable_records()
@@ -3863,6 +4729,22 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
                 region: accounts
                     .mountpoint(&record.mountpoint)
                     .and_then(|mountpoint| mountpoint.region.clone()),
+                owner_username: connection_metadata
+                    .get(&record.mountpoint)
+                    .and_then(|metadata| metadata.owner_username.clone())
+                    .or_else(|| mountpoint_owner_username(&accounts, &record.mountpoint)),
+                source_ip: connection_metadata
+                    .get(&record.mountpoint)
+                    .and_then(|metadata| metadata.source_ip.clone()),
+                software: connection_metadata
+                    .get(&record.mountpoint)
+                    .and_then(|metadata| metadata.software.clone()),
+                ntrip_version: connection_metadata
+                    .get(&record.mountpoint)
+                    .and_then(|metadata| metadata.ntrip_version.clone()),
+                connected_at: connection_metadata
+                    .get(&record.mountpoint)
+                    .and_then(|metadata| metadata.connected_at.clone()),
                 record,
                 caster_id: state.caster_id.clone(),
                 admission,
@@ -3884,6 +4766,22 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
             entries.insert(
                 record.mountpoint.clone(),
                 SourceEntry {
+                    owner_username: connection_metadata
+                        .get(&record.mountpoint)
+                        .and_then(|metadata| metadata.owner_username.clone())
+                        .or_else(|| mountpoint_owner_username(&accounts, &record.mountpoint)),
+                    source_ip: connection_metadata
+                        .get(&record.mountpoint)
+                        .and_then(|metadata| metadata.source_ip.clone()),
+                    software: connection_metadata
+                        .get(&record.mountpoint)
+                        .and_then(|metadata| metadata.software.clone()),
+                    ntrip_version: connection_metadata
+                        .get(&record.mountpoint)
+                        .and_then(|metadata| metadata.ntrip_version.clone()),
+                    connected_at: connection_metadata
+                        .get(&record.mountpoint)
+                        .and_then(|metadata| metadata.connected_at.clone()),
                     record,
                     caster_id,
                     region,
@@ -3898,9 +4796,12 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
     let filtered = entries
         .into_values()
         .filter(|entry| {
-            primary_format
+            mountpoint_search
                 .as_deref()
-                .is_none_or(|format| source_format(&entry.record.format) == format)
+                .is_none_or(|name| entry.record.mountpoint.to_ascii_lowercase().contains(name))
+                && primary_format
+                    .as_deref()
+                    .is_none_or(|format| source_format(&entry.record.format) == format)
                 && caster_id.is_none_or(|caster_id| entry.caster_id == caster_id)
                 && region.is_none_or(|region| entry.region.as_deref() == Some(region))
                 && validation_result.is_none_or(|result| {
@@ -3940,6 +4841,32 @@ async fn sources(state: &AdminState, query: &BTreeMap<&str, &str>) -> Result<Val
                 object.insert(
                     "admission".to_owned(),
                     serde_json::to_value(entry.admission).unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "owner_username".to_owned(),
+                    entry
+                        .owner_username
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "source_ip".to_owned(),
+                    entry.source_ip.map(Value::String).unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "software".to_owned(),
+                    entry.software.map(Value::String).unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "ntrip_version".to_owned(),
+                    entry
+                        .ntrip_version
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "connected_at".to_owned(),
+                    entry.connected_at.map(Value::String).unwrap_or(Value::Null),
                 );
             }
             record
@@ -4062,6 +4989,530 @@ fn response(status: u16, body: Value) -> Vec<u8> {
     response_with_headers(status, body, &[])
 }
 
+async fn handle_pki_join_requests(
+    state: &AdminState,
+    access: &Access,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> io::Result<Vec<u8>> {
+    let Access::Admin(identity) = access else {
+        return Ok(response(
+            403,
+            json!({"code":"FORBIDDEN","message":"administrator account required"}),
+        ));
+    };
+    let Some(pki) = &state.pki_admin else {
+        return Ok(response(
+            503,
+            json!({"code":"UNAVAILABLE","message":"PKI enrollment store unavailable"}),
+        ));
+    };
+    if method == "GET" && path == "/admin/v1/pki/join-requests" {
+        let mut client = pki.client.clone();
+        let requests = match list_requests(&mut client, &pki.cluster_id).await {
+            Ok(requests) => requests,
+            Err(error) => {
+                return Ok(response(
+                    503,
+                    json!({"code":"UNAVAILABLE","message":error.to_string()}),
+                ));
+            }
+        };
+        return Ok(response(
+            200,
+            json!({
+                "requests": requests
+                    .into_iter()
+                    .map(|stored| stored.record)
+                    .collect::<Vec<_>>()
+            }),
+        ));
+    }
+    let Some(rest) = path.strip_prefix("/admin/v1/pki/join-requests/") else {
+        return Ok(response(404, json!({"code":"NOT_FOUND"})));
+    };
+    let Some((request_id, action)) = rest.rsplit_once('/') else {
+        return Ok(response(404, json!({"code":"NOT_FOUND"})));
+    };
+    if request_id.is_empty() || !matches!(action, "approve" | "reject") {
+        return Ok(response(404, json!({"code":"NOT_FOUND"})));
+    }
+    let mut client = pki.client.clone();
+    let mut stored = match load_request(&mut client, &pki.cluster_id, request_id).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Ok(response(404, json!({"code":"NOT_FOUND"}))),
+        Err(error) => {
+            return Ok(response(
+                503,
+                json!({"code":"UNAVAILABLE","message":error.to_string()}),
+            ));
+        }
+    };
+    if action == "approve" {
+        let requests = match list_requests(&mut client, &pki.cluster_id).await {
+            Ok(requests) => requests,
+            Err(error) => {
+                return Ok(response(
+                    503,
+                    json!({"code":"UNAVAILABLE","message":error.to_string()}),
+                ));
+            }
+        };
+        if requests.iter().any(|candidate| {
+            candidate.record.request_id != stored.record.request_id
+                && candidate.record.caster_id == stored.record.caster_id
+                && matches!(
+                    candidate.record.state,
+                    EnrollmentState::Approved | EnrollmentState::Issued | EnrollmentState::Active
+                )
+        }) {
+            return Ok(response(
+                409,
+                json!({
+                    "code": "IDENTITY_CONFLICT",
+                    "message": "caster_id already has an approved or active certificate"
+                }),
+            ));
+        }
+    }
+    let now = now_timestamp().parse::<i64>().unwrap_or_default();
+    let transition = if action == "approve" {
+        stored.record.approve(&identity.username, now)
+    } else {
+        let reason = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|body| {
+                body.get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "administrator rejected enrollment".to_owned());
+        stored.record.reject(&reason, now)
+    };
+    if let Err(error) = transition {
+        return Ok(response(
+            409,
+            json!({"code":"INVALID_STATE","message":error.to_string()}),
+        ));
+    }
+    let updated = match replace_request(&mut client, &stored).await {
+        Ok(updated) => updated,
+        Err(error) => {
+            return Ok(response(
+                409,
+                json!({"code":"REQUEST_CHANGED","message":error.to_string()}),
+            ));
+        }
+    };
+    audit(
+        state,
+        None,
+        &identity.username,
+        if action == "approve" {
+            "pki.join.approve"
+        } else {
+            "pki.join.reject"
+        },
+        &stored.record.request_id,
+        "success",
+        json!({
+            "caster_id": stored.record.caster_id,
+            "public_key_fingerprint": stored.record.public_key_fingerprint,
+        }),
+    );
+    Ok(response(
+        200,
+        json!({
+            "request_id": updated.record.request_id,
+            "state": updated.record.state,
+        }),
+    ))
+}
+
+async fn handle_ntrip_tls_import(
+    state: &AdminState,
+    access: &Access,
+    method: &str,
+    body: &str,
+) -> io::Result<Vec<u8>> {
+    let Access::Admin(identity) = access else {
+        return Ok(response(
+            403,
+            json!({"code":"FORBIDDEN","message":"administrator account required"}),
+        ));
+    };
+    if method != "POST" {
+        return Ok(response(405, json!({"code":"METHOD_NOT_ALLOWED"})));
+    }
+    if current_request_scheme() != RequestScheme::Https {
+        return Ok(response(
+            403,
+            json!({"code":"HTTPS_REQUIRED","message":"private key import requires HTTPS"}),
+        ));
+    }
+    let Some(pki) = &state.pki_admin else {
+        return Ok(response(
+            503,
+            json!({"code":"UNAVAILABLE","message":"PKI store unavailable"}),
+        ));
+    };
+    let (Some(certificate_file), Some(private_key_file)) = (
+        pki.public_tls_certificate.as_ref(),
+        pki.public_tls_private_key.as_ref(),
+    ) else {
+        return Ok(response(
+            503,
+            json!({"code":"UNAVAILABLE","message":"public TLS paths unavailable"}),
+        ));
+    };
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Ok(response(400, json!({"code":"BAD_REQUEST"})));
+    };
+    let Some(certificate) = value.get("certificate_pem").and_then(Value::as_str) else {
+        return Ok(response(400, json!({"code":"BAD_REQUEST"})));
+    };
+    let Some(private_key) = value.get("private_key_pem").and_then(Value::as_str) else {
+        return Ok(response(400, json!({"code":"BAD_REQUEST"})));
+    };
+    let Some(expected_names) = value
+        .get("expected_names")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    else {
+        return Ok(response(400, json!({"code":"BAD_REQUEST"})));
+    };
+    let material = match validate_ntrip_tls_material(certificate, private_key, &expected_names) {
+        Ok(material) => material,
+        Err(error) => {
+            return Ok(response(
+                400,
+                json!({"code":"NTRIP_TLS_INVALID","message":error.to_string()}),
+            ));
+        }
+    };
+    write_admin_file(certificate_file, certificate.as_bytes(), false)?;
+    write_admin_file(private_key_file, private_key.as_bytes(), true)?;
+    audit(
+        state,
+        None,
+        &identity.username,
+        "pki.ntrip_tls.import",
+        "NTRIP TLS certificate",
+        "success",
+        json!({
+            "fingerprint": material.certificate_fingerprint,
+            "names": material.names,
+            "not_after_unix": material.not_after_unix,
+        }),
+    );
+    Ok(response(
+        200,
+        json!({
+            "certificate_fingerprint": material.certificate_fingerprint,
+            "names": material.names,
+            "not_after_unix": material.not_after_unix,
+            "certificate_file": certificate_file,
+            "private_key_file": private_key_file,
+        }),
+    ))
+}
+
+async fn handle_pki_node_control(
+    state: &AdminState,
+    access: &Access,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> io::Result<Vec<u8>> {
+    let Access::Admin(identity) = access else {
+        return Ok(response(
+            403,
+            json!({"code":"FORBIDDEN","message":"administrator account required"}),
+        ));
+    };
+    let Some(pki) = &state.pki_admin else {
+        return Ok(response(
+            503,
+            json!({"code":"UNAVAILABLE","message":"PKI store unavailable"}),
+        ));
+    };
+    let mut client = pki.client.clone();
+    if method == "GET" && path == "/admin/v1/pki/crl" {
+        return match load_crl(&mut client, &pki.cluster_id).await {
+            Ok(Some(crl)) => Ok(response(200, json!({"crl_pem": crl}))),
+            Ok(None) => Ok(response(404, json!({"code":"NOT_FOUND"}))),
+            Err(error) => Ok(response(
+                503,
+                json!({"code":"UNAVAILABLE","message":error.to_string()}),
+            )),
+        };
+    }
+    if method != "POST" {
+        return Ok(response(405, json!({"code":"METHOD_NOT_ALLOWED"})));
+    }
+    let Some(caster_id) = path
+        .strip_prefix("/admin/v1/pki/nodes/")
+        .and_then(|value| value.strip_suffix("/revoke"))
+    else {
+        return Ok(response(404, json!({"code":"NOT_FOUND"})));
+    };
+    // 优先使用「当前在用证书」登记表：节点续期后 serial 会变，join-request 里留下的是旧号。
+    let serial_number = match load_node_certificate(&mut client, &pki.cluster_id, caster_id).await {
+        Ok(Some(node)) => node.serial_number,
+        Ok(None) => {
+            let requests = match list_requests(&mut client, &pki.cluster_id).await {
+                Ok(requests) => requests,
+                Err(error) => {
+                    return Ok(response(
+                        503,
+                        json!({"code":"UNAVAILABLE","message":error.to_string()}),
+                    ));
+                }
+            };
+            match requests
+                .into_iter()
+                .filter(|stored| {
+                    stored.record.caster_id == caster_id && stored.record.serial_number.is_some()
+                })
+                .max_by_key(|stored| stored.record.created_at_unix_s)
+                .and_then(|stored| stored.record.serial_number)
+            {
+                Some(serial) => serial,
+                None => return Ok(response(404, json!({"code":"NOT_FOUND"}))),
+            }
+        }
+        Err(error) => {
+            return Ok(response(
+                503,
+                json!({"code":"UNAVAILABLE","message":error.to_string()}),
+            ));
+        }
+    };
+    let reason = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| {
+            body.get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unspecified".to_owned());
+    let now = now_timestamp().parse::<i64>().unwrap_or_default();
+    let record = match revoke_node(
+        &mut client,
+        &pki.cluster_id,
+        caster_id,
+        &serial_number,
+        &reason,
+        now,
+    )
+    .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            return Ok(response(
+                503,
+                json!({"code":"UNAVAILABLE","message":error.to_string()}),
+            ));
+        }
+    };
+    audit(
+        state,
+        None,
+        &identity.username,
+        "pki.node.revoke",
+        caster_id,
+        "success",
+        json!({
+            "serial_number": record.serial_number,
+            "reason": record.reason,
+        }),
+    );
+    Ok(response(
+        200,
+        json!({
+            "caster_id": caster_id,
+            "serial_number": record.serial_number,
+            "reason": record.reason,
+            "state": "revoked"
+        }),
+    ))
+}
+
+async fn handle_pki_rotation(
+    state: &AdminState,
+    access: &Access,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> io::Result<Vec<u8>> {
+    let Access::Admin(identity) = access else {
+        return Ok(response(
+            403,
+            json!({"code":"FORBIDDEN","message":"administrator account required"}),
+        ));
+    };
+    let Some(pki) = &state.pki_admin else {
+        return Ok(response(
+            503,
+            json!({"code":"UNAVAILABLE","message":"PKI store unavailable"}),
+        ));
+    };
+    let mut client = pki.client.clone();
+    if method == "GET" && path == "/admin/v1/pki/rotation" {
+        return match load_rotation_state(&mut client, &pki.cluster_id).await {
+            Ok(Some(rotation)) => Ok(response(200, json!({"rotation": rotation}))),
+            Ok(None) => Ok(response(
+                200,
+                json!({
+                    "rotation": {
+                        "phase": RotationPhase::Idle,
+                        "generation": 0,
+                        "previous_generation": 0
+                    }
+                }),
+            )),
+            Err(error) => Ok(response(
+                503,
+                json!({"code":"UNAVAILABLE","message":error.to_string()}),
+            )),
+        };
+    }
+    if method != "POST" {
+        return Ok(response(405, json!({"code":"METHOD_NOT_ALLOWED"})));
+    }
+    let action = path
+        .strip_prefix("/admin/v1/pki/issuing-ca/rotate/")
+        .unwrap_or_default();
+    let now = now_timestamp().parse::<i64>().unwrap_or_default();
+    let result = if action == "prepare" {
+        let value = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let Some(generation) = value.get("generation").and_then(Value::as_u64) else {
+            return Ok(response(400, json!({"code":"BAD_REQUEST"})));
+        };
+        let previous = value
+            .get("previous_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        begin_rotation(
+            &mut client,
+            &pki.cluster_id,
+            u32::try_from(generation).unwrap_or(u32::MAX),
+            u32::try_from(previous).unwrap_or(u32::MAX),
+            &identity.username,
+            now,
+        )
+        .await
+        .map(|state| (200, state))
+    } else {
+        let (phase, note) = match action {
+            "import" => (
+                RotationPhase::Signed,
+                "new Issuing CA public certificate imported",
+            ),
+            "distributed" => (
+                RotationPhase::Distributed,
+                "new CA key distributed to core nodes",
+            ),
+            "publish" => (
+                RotationPhase::TrustPublished,
+                "trust bundle includes old and new CA",
+            ),
+            "activate" => (RotationPhase::Issuing, "new CA generation is active"),
+            "drain" => (
+                RotationPhase::Draining,
+                "old CA retained for overlap window",
+            ),
+            "finalize" => (RotationPhase::Idle, "old CA removed and revoked"),
+            "abort" => (RotationPhase::Idle, "rotation aborted by administrator"),
+            _ => return Ok(response(404, json!({"code":"NOT_FOUND"}))),
+        };
+        transition_rotation(
+            &mut client,
+            &pki.cluster_id,
+            phase,
+            &identity.username,
+            note,
+            now,
+        )
+        .await
+        .map(|state| (200, state))
+    };
+    match result {
+        Ok((status, rotation)) => {
+            audit(
+                state,
+                None,
+                &identity.username,
+                "pki.ca.rotate",
+                action,
+                "success",
+                json!({"generation": rotation.generation, "phase": rotation.phase}),
+            );
+            Ok(response(status, json!({"rotation": rotation})))
+        }
+        Err(error) => Ok(response(
+            409,
+            json!({"code":"ROTATION_INVALID","message":error.to_string()}),
+        )),
+    }
+}
+
+fn write_admin_file(path: &std::path::Path, contents: &[u8], private: bool) -> io::Result<()> {
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        random_request_id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &temporary,
+            std::fs::Permissions::from_mode(if private { 0o600 } else { 0o644 }),
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
+fn hsts_header() -> &'static str {
+    match current_request_scheme() {
+        RequestScheme::Https => "Strict-Transport-Security: max-age=31536000\r\n",
+        RequestScheme::Http => "",
+    }
+}
+
+fn session_cookie(value: &str, max_age: i64) -> String {
+    session_cookie_named(
+        admin_session_cookie(current_request_scheme()),
+        value,
+        max_age,
+    )
+}
+
+fn session_cookie_named(name: &str, value: &str, max_age: i64) -> String {
+    let secure = match current_request_scheme() {
+        RequestScheme::Https => "; Secure",
+        RequestScheme::Http => "",
+    };
+    format!("{name}={value}; Path=/admin; HttpOnly{secure}; SameSite=Strict; Max-Age={max_age}")
+}
+
 fn response_with_headers(status: u16, body: Value, extra: &[(&str, String)]) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -4100,8 +5551,9 @@ fn response_with_headers(status: u16, body: Value, extra: &[(&str, String)]) -> 
         body.to_string()
     };
     let mut response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nStrict-Transport-Security: max-age=31536000\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{hsts}Referrer-Policy: no-referrer\r\nConnection: close\r\n",
+        body.len(),
+        hsts = hsts_header(),
     );
     if let Some(request_id) = request_id {
         response.push_str(&format!("X-Request-ID: {request_id}\r\n"));
@@ -4115,13 +5567,15 @@ fn response_with_headers(status: u16, body: Value, extra: &[(&str, String)]) -> 
 }
 
 fn html_response(body: &str) -> Vec<u8> {
+    let body = body.replace("__RCASTER_VERSION__", env!("CARGO_PKG_VERSION"));
     let request_id = REQUEST_ID
         .try_with(Clone::clone)
         .map(|request_id| format!("X-Request-ID: {request_id}\r\n"))
         .unwrap_or_default();
     format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nStrict-Transport-Security: max-age=31536000\r\nReferrer-Policy: no-referrer\r\n{request_id}Connection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\n{hsts}Referrer-Policy: no-referrer\r\n{request_id}Connection: close\r\n\r\n{body}",
+        body.len(),
+        hsts = hsts_header(),
     )
     .into_bytes()
 }
@@ -4134,33 +5588,99 @@ fn javascript_response(body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-const ADMIN_HTML: &str = r#"<!doctype html>
+const ADMIN_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RCaster Admin</title>
-<style>body{font:15px system-ui;margin:0;background:#f5f6f8;color:#17202a}header{background:#17202a;color:white;padding:16px 24px}main{max-width:1100px;margin:24px auto;padding:0 18px}section{background:white;border:1px solid #d9dee5;border-radius:8px;padding:18px;margin-bottom:16px}input{width:360px;max-width:70%;padding:8px}textarea{width:100%;min-height:260px;font:13px ui-monospace;box-sizing:border-box}button{padding:8px 14px;margin-left:8px}pre{overflow:auto;white-space:pre-wrap}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #e5e7eb;padding:7px;text-align:left}canvas{width:100%;height:auto;border:1px solid #d9dee5}</style></head>
-<body><header><strong>RCaster Admin</strong></header><main>
-<section id="login"><h3>Administrator login</h3><label>Username <input id="username" autocomplete="username"></label><label>Password <input id="password" type="password" autocomplete="current-password"></label><button onclick="login()">Sign in</button><p id="status" role="status" aria-live="polite">Sign in to continue.</p></section>
-<section id="account" hidden><p id="account-name"></p><p><span id="connection-status" role="status" aria-live="polite"></span></p><p id="data-freshness" role="status" aria-live="polite"></p><p id="read-only" hidden><strong>Read-only service session.</strong> Mutations are disabled.</p><button id="logout" onclick="logout()">Sign out</button></section>
-<section><h3>Cluster</h3><pre id="cluster">-</pre><h3>Source filters</h3><p><input id="source-format" aria-label="Source format" placeholder="format"><input id="source-validation" aria-label="Validation result" placeholder="pass/warn/fail"><input id="source-caster" aria-label="Caster ID" placeholder="caster id"><select id="source-mismatch" aria-label="Expected format mismatch"><option value="">any mismatch</option><option value="true">mismatch</option><option value="false">match</option></select><input id="source-msm" aria-label="MSM version" type="number" min="1" max="7" placeholder="MSM"><button onclick="loadSources()">Apply</button></p><h3>Sources</h3><table><thead><tr><th>Mountpoint</th><th>Format</th><th>Details</th><th>Caster</th><th>Validation</th><th>MSM</th><th>Action</th></tr></thead><tbody id="sources"></tbody></table></section>
-<section><h3>Source health</h3><button id="live-retry" hidden onclick="retrySourceMonitor()">Retry live</button><pre id="source-health">Select Health or History on a source.</pre><canvas id="history-chart" width="1000" height="180" aria-label="Source history chart"></canvas></section>
-<section><h3>Relays</h3><table><thead><tr><th>Mountpoint</th><th>Subscribers</th></tr></thead><tbody id="relays"></tbody></table></section>
-<section><h3>Users</h3><p class="write-control"><strong id="user-mode">New user</strong><button id="user-cancel" onclick="resetUser()">Cancel</button><input id="user-id" aria-label="User ID" aria-describedby="user-validation" placeholder="user id"><input id="user-name" aria-label="Username" aria-describedby="user-validation" placeholder="username"><input id="user-password" aria-label="Password" type="password" aria-describedby="user-validation" placeholder="password (blank to keep)"><select id="user-role" aria-label="Role"><option value="user">user</option><option value="admin">admin</option></select><label><input id="user-enabled" type="checkbox" checked> enabled</label><label><input id="user-ntrip-enabled" type="checkbox" checked> NTRIP</label><label><input id="user-web-enabled" type="checkbox"> Web</label><button id="user-save" data-action-key="user-save" onclick="saveUser()">Save user</button><small id="user-validation" role="alert"></small></p><table><thead><tr><th>Username</th><th>Role</th><th>Enabled</th><th>NTRIP</th><th>Web</th><th>Action</th></tr></thead><tbody id="users"></tbody></table></section>
-<section><h3>Mountpoints</h3><p class="write-control"><strong id="mount-mode">New mountpoint</strong><button id="mount-cancel" onclick="resetMount()">Cancel</button><input id="mount-name" aria-label="Mountpoint" aria-describedby="mount-validation" placeholder="mountpoint"><input id="mount-owner" aria-label="Owner user ID" aria-describedby="mount-validation" placeholder="owner user id"><input id="mount-password" aria-label="NTRIP1 upload password" type="password" placeholder="upload password (blank to keep)"><input id="mount-region" aria-label="Region" placeholder="region"><input id="mount-latitude" aria-label="Latitude" aria-describedby="mount-validation" type="number" step="any" placeholder="latitude"><input id="mount-longitude" aria-label="Longitude" aria-describedby="mount-validation" type="number" step="any" placeholder="longitude"><input id="mount-radius" aria-label="Coverage radius (m)" aria-describedby="mount-validation" type="number" min="0" step="any" placeholder="coverage radius (m)"><input id="mount-str-fields" aria-label="STR fields JSON" aria-describedby="mount-validation" placeholder="STR fields JSON"><input id="mount-source-expectation" aria-label="Source expectation JSON" aria-describedby="mount-validation" placeholder="source expectation JSON"><label><input id="mount-enabled" type="checkbox" checked> enabled</label><label><input id="mount-advertise" type="checkbox" checked> advertise</label><button id="mount-save" data-action-key="mount-save" onclick="saveMount()">Save mountpoint</button><small id="mount-validation" role="alert"></small></p><table><thead><tr><th>Mountpoint</th><th>Owner</th><th>Enabled</th><th>Region</th><th>Latitude</th><th>Longitude</th><th>Radius (m)</th><th>Action</th></tr></thead><tbody id="mountpoints"></tbody></table></section>
-<section id="api-tokens-section"><h3>API tokens</h3><p><input id="api-token-name" aria-label="Token name" placeholder="token name"><select id="api-token-scope" aria-label="Scope"><option value="read">read only</option><option value="write" selected>read + write</option></select><input id="api-token-expiry" aria-label="Expiry seconds" type="number" min="0" placeholder="expiry seconds (optional)"><button id="api-token-create" data-action-key="api-token-create" onclick="createApiToken()">Create token</button></p><pre id="api-token-secret"></pre><table><thead><tr><th>ID</th><th>Name</th><th>Owner</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead><tbody id="api-tokens"></tbody></table></section>
-<section><h3>Blacklist</h3><p class="write-control"><input id="bl-id" aria-label="Rule ID" placeholder="rule id"><input id="bl-cidr" aria-label="CIDR" placeholder="CIDR"><input id="bl-quota" aria-label="Quota" type="number" value="0" style="width:90px"><input id="bl-description" aria-label="Description" placeholder="description"><button id="blacklist-save" data-action-key="blacklist-save" onclick="addBlacklist()">Add rule</button></p><table><thead><tr><th>ID</th><th>CIDR</th><th>Quota</th><th>Enabled</th></tr></thead><tbody id="blacklist"></tbody></table></section>
-<section><h3>Sessions</h3><table><thead><tr><th>Type</th><th>User</th><th>Mountpoint</th><th>Caster</th></tr></thead><tbody id="sessions"></tbody></table></section>
-<section><h3>Source cooldowns</h3><table><thead><tr><th>Mountpoint</th><th>Source IP</th><th>Reason</th><th>Expires</th><th>Action</th></tr></thead><tbody id="cooldowns"></tbody></table></section>
-<section><h3>Source events</h3><table><thead><tr><th>Timestamp</th><th>Mountpoint</th><th>Event</th><th>Reason</th><th>Caster</th></tr></thead><tbody id="source-events"></tbody></table></section>
-<section><h3>NEAR clients</h3><table><thead><tr><th>Type</th><th>User</th><th>Mountpoint</th><th>Current source</th><th>Caster</th></tr></thead><tbody id="near-clients"></tbody></table></section>
-<section><h3>Maintenance</h3><pre id="maintenance">-</pre><button class="write-control" data-action-key="maintenance-enable" onclick="setMaintenance(true)">Enter maintenance</button><button class="write-control" data-action-key="maintenance-disable" onclick="setMaintenance(false)">Leave maintenance</button></section>
-<section><h3>Configuration</h3><pre id="config-status">-</pre><textarea id="config-json" aria-label="Caster configuration JSON" spellcheck="false"></textarea><p class="write-control"><button id="config-preview" data-action-key="config-preview" onclick="previewConfig()">Preview changes</button><button id="config-apply" data-action-key="config-apply" onclick="saveConfig()" hidden>Apply config</button><button id="config-reload" data-action-key="config-reload" onclick="reloadConfig()">Reload config</button></p><pre id="config-diff" aria-live="polite"></pre><table><thead><tr><th>Generation</th><th>Revision</th><th>Source health</th></tr></thead><tbody id="config-revisions"></tbody></table></section>
-<section><h3>Versions</h3><pre id="versions-summary">-</pre><table><thead><tr><th>Caster</th><th>Version</th><th>Healthy</th><th>Maintenance</th><th>Started</th></tr></thead><tbody id="versions"></tbody></table></section>
-<section><h3>Operation lookup</h3><p class="write-control"><input id="operation-id" aria-label="Operation ID" placeholder="operation id"><button onclick="loadOperation()">Load operation</button><button id="operation-cancel" data-action-key="operation-cancel" onclick="controlOperation('cancel')">Cancel operation</button><button id="operation-retry" data-action-key="operation-retry" onclick="controlOperation('retry')">Retry operation</button></p><pre id="operation">-</pre></section>
-<section class="write-control"><h3>Batch operations</h3><select id="batch-action" aria-label="Batch action"><option value="users.disable">Disable users</option><option value="users.delete">Delete users</option><option value="mountpoints.disable">Disable mountpoints</option><option value="mountpoints.change_owner">Change mountpoint owner (mountpoint=owner)</option><option value="sessions.drop">Drop sessions</option></select><textarea id="batch-targets" aria-label="Batch targets" placeholder="one target per line; owner migration uses mountpoint=owner"></textarea><p><button id="batch-preview" data-action-key="batch-preview" onclick="previewBatchDisable()">Preview</button><button id="batch-disable-start" data-action-key="batch-start" onclick="startBatchDisable()" hidden>Start operation</button></p><pre id="batch-operation">-</pre></section>
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{width:100%;max-width:100%;overflow-x:hidden}body{font:15px system-ui;margin:0;background:#f3f5f7;color:#17202a}
+.admin-layout{min-height:100vh;padding-left:230px}.admin-sidebar{position:fixed;inset:0 auto 0 0;width:230px;height:100vh;overflow:auto;background:#17202a;color:#f8fafc;padding:18px;display:flex;flex-direction:column}
+.admin-layout[hidden]{display:none}.login-shell{max-width:420px;margin:clamp(40px,14vh,120px) auto;padding:24px;background:white;border:1px solid #d9dee5;border-radius:10px;box-shadow:0 10px 30px #0f172a1a}.login-shell h3{margin-top:0}.login-shell label{display:block;margin:10px 0}.login-shell input{width:100%;margin:5px 0}.login-shell button{width:100%;margin-top:10px;background:#17202a;color:white;border:0;border-radius:6px}
+.admin-embedded .admin-layout{padding-left:0}.admin-embedded .admin-sidebar{display:none}.admin-embedded main{max-width:none;padding:14px}.admin-embedded .login-shell{margin-top:40px}.admin-language{position:fixed;right:18px;top:12px;z-index:30;padding:7px 9px;border:1px solid #cbd5e1;border-radius:7px;background:#fff;color:#17202a}.admin-embedded .admin-language{display:none}
+.brand{display:flex;flex-direction:column;gap:4px;padding:4px 6px 18px}.brand span{color:#94a3b8;font-size:12px}.sidebar-card{background:#213041;border:1px solid #334155;border-radius:8px;padding:12px;margin-bottom:12px}.sidebar-card input{width:100%;margin:4px 0;background:#0f172a;color:white;border:1px solid #475569;border-radius:6px;padding:8px}.sidebar-card button{width:100%;margin:8px 0 0}
+.sidebar-brand-meta{display:flex;flex-direction:column;gap:5px;margin-top:auto;padding:14px 6px 4px;border-top:1px solid #334155;color:#94a3b8;font-size:12px}.sidebar-brand-meta a{color:#93c5fd;text-decoration:none}
+nav[aria-label="Admin pages"]{display:flex;flex-direction:column;gap:4px}nav a{color:#cbd5e1;text-decoration:none;padding:10px 12px;border-radius:7px}nav a:hover,nav a[aria-current="page"]{background:#e2e8f0;color:#0f172a}
+main{min-width:0;padding:28px;max-width:1500px;margin:0 auto}.page-heading{margin:0 0 18px}.page-heading h2{margin:0 0 5px;font-size:24px}.page-heading p{margin:0;color:#64748b}.page[hidden]{display:none}.page>section{max-width:100%;min-width:0;overflow-x:auto;background:white;border:1px solid #d9dee5;border-radius:9px;padding:18px;margin-bottom:16px;box-shadow:0 1px 2px #0f172a0d}
+section h3{margin-top:0}input,select{padding:8px;margin:3px;border:1px solid #cbd5e1;border-radius:6px}input{width:min(360px,70%)}textarea{width:100%;min-height:260px;font:13px ui-monospace}button{padding:8px 14px;margin:6px 6px 6px 0}pre{max-width:100%;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #e5e7eb;padding:7px;text-align:left;vertical-align:top;overflow-wrap:normal;word-break:normal}th{white-space:nowrap}canvas{width:100%;height:auto;border:1px solid #d9dee5}.write-control{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.write-control input,.write-control select,.write-control button,.write-control label{margin:0}.write-control>strong,.write-control>small{flex-basis:100%}.write-control label{display:inline-flex;align-items:center;gap:5px;padding:7px 10px;border:1px solid #e2e8f0;border-radius:6px;background:#f8fafc;white-space:nowrap}input[aria-invalid="true"],select[aria-invalid="true"]{border-color:#dc2626!important;background:#fef2f2;outline:2px solid #fecaca}[role="alert"]{color:#b91c1c!important}details.advanced-settings{width:100%;border:1px solid #e2e8f0;border-radius:7px;padding:10px;background:#f8fafc}details.advanced-settings summary{cursor:pointer;font-weight:650;color:#334155}.field-help{display:block;width:100%;color:#64748b;font-size:12px}
+#status{color:#cbd5e1}#data-freshness[data-stale="true"]{color:#fca5a5!important}#read-only{color:#fde68a}
+@media(max-width:700px){.admin-layout{padding-left:0}.admin-sidebar{position:static;width:auto;height:auto}main{padding:14px}input{width:100%;max-width:100%}.write-control{align-items:stretch}.write-control input,.write-control select,.write-control button{width:100%;max-width:100%}.page>section{padding:12px;overflow-x:auto}}
+#admin-toasts{position:fixed;right:16px;bottom:16px;z-index:60;display:flex;flex-direction:column;gap:8px;max-width:min(420px,calc(100vw - 32px));pointer-events:none}
+.admin-toast{padding:10px 14px;border-radius:8px;font-size:14px;line-height:1.45;box-shadow:0 10px 30px #0f172a26;background:#17202a;color:#fff;pointer-events:auto;animation:admin-toast-in .18s ease-out}
+.admin-toast.success{background:#166534}.admin-toast.error{background:#b91c1c}
+button.danger{background:#b91c1c;border-color:#991b1b;color:#fff}
+button.danger:hover{background:#991b1b}
+.fingerprint{display:inline-block;max-width:34ch;padding:2px 6px;border-radius:4px;background:#0f172a0d;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.4;word-break:break-all;cursor:pointer}
+.fingerprint:hover{background:#0f172a1a}
+.fingerprint:focus-visible{outline:2px solid #2563eb;outline-offset:1px}
+.rotation-summary{white-space:pre-line;padding:10px 12px;border-radius:8px;background:#0f172a0d;line-height:1.6;margin:0 0 12px}
+.field-help.warn{color:#92400e;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:6px 9px}
+.filter-bar{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;margin:0 0 12px}
+.filter-bar label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#5b6675}
+.filter-bar input,.filter-bar select{min-width:120px}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 12px}
+.stat-card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid #0f172a1a;border-radius:8px;background:#ffffff}
+.stat-card .stat-label{font-size:12px;color:#5b6675}
+.stat-card .stat-value{font-size:18px;line-height:1.25;font-variant-numeric:tabular-nums}
+.stat-card.ok{border-color:#16a34a66;background:#f0fdf4}
+.stat-card.warn{border-color:#d9770666;background:#fffbeb}
+.stat-card.bad{border-color:#dc262666;background:#fef2f2}
+.sat-monitor-empty{padding:20px;text-align:center;color:#64748b;border:1px dashed #cbd5e1;border-radius:10px;background:#f8fafc}
+.sat-monitor-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:9px;margin:0 0 14px}
+.sat-summary-card{padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc}
+.sat-summary-card span{display:block;color:#64748b;font-size:12px}.sat-summary-card strong{display:block;margin-top:3px;font-size:18px;font-variant-numeric:tabular-nums}
+.user-status{display:inline-flex;align-items:center;gap:5px;font-weight:650}.user-status::before{content:"";width:8px;height:8px;border-radius:50%;background:#94a3b8}.user-status.online{color:#15803d}.user-status.online::before{background:#22c55e;box-shadow:0 0 0 3px #bbf7d0}
+.pager-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:12px;color:#475569;font-size:13px}.pager-bar button{margin:0}.pager-bar button:disabled{opacity:.45;cursor:not-allowed}
+.satellite-groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.gnss-block{border:1px solid #dbe3ec;border-radius:10px;background:#fff;padding:9px;min-width:0}
+.gnss-block-header{display:flex;align-items:center;gap:8px;margin-bottom:8px}.gnss-dot{width:10px;height:10px;border-radius:50%;background:var(--gnss-color);box-shadow:0 0 0 3px color-mix(in srgb,var(--gnss-color) 18%,transparent)}.gnss-block-header strong{font-size:14px}.gnss-count{margin-left:auto;padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--gnss-color) 12%,white);color:var(--gnss-color);font-size:12px;font-weight:650}
+.page[data-page="sources"] table{min-width:1200px}
+.signal-bars{display:flex;align-items:flex-end;gap:4px;height:172px;padding:22px 2px 24px;overflow-x:auto;overflow-y:hidden;border-top:1px solid #eef2f7}
+.signal-bar{position:relative;flex:0 0 24px;width:24px;min-height:4px;border-radius:6px 6px 2px 2px;background:linear-gradient(180deg,#ffffff66,transparent),var(--bar-color);transition:height .3s ease,background-color .3s ease;cursor:default}
+.bar-band{position:absolute;bottom:calc(100% + 3px);left:50%;transform:translateX(-50%);font-size:10px;font-weight:700;color:#475569;white-space:nowrap}
+.bar-prn{position:absolute;top:calc(100% + 4px);left:50%;transform:translateX(-50%);font-size:9px;color:#64748b;white-space:nowrap}
+.sat-monitor-note{margin:10px 0 0;color:#64748b;font-size:12px}
+@keyframes admin-toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media(max-width:700px){#admin-toasts{left:10px;right:10px;bottom:10px;max-width:none}}
+@media(max-width:700px){.admin-language{position:static;display:block;margin:0 0 8px auto}.admin-embedded .admin-language{position:fixed;margin:0}#admin-nav{display:flex;gap:6px;overflow-x:auto;white-space:nowrap;padding:6px 0;scrollbar-width:thin}#admin-nav a{flex:0 0 auto;padding:6px 12px;border-radius:999px;border:1px solid #0f172a1f}.sidebar-card{margin:6px 0}.brand span{display:none}}
+</style></head>
+<body><select id="admin-language" class="admin-language" aria-label="Language"><option value="zh-CN">中文</option><option value="en">English</option></select><section id="login" class="login-shell" onkeydown="if(event.key==='Enter')login()"><h3 data-admin-i18n="login.title">Administrator login</h3><label><span data-admin-i18n="login.username">Username</span> <input id="username" autocomplete="username"></label><label><span data-admin-i18n="login.password">Password</span> <input id="password" type="password" autocomplete="current-password"></label><button onclick="login()" data-admin-i18n="login.signIn">Sign in</button><p id="status" role="status" aria-live="polite" data-admin-i18n="login.prompt">Sign in to continue.</p></section>
+<div class="admin-layout" id="admin-shell" hidden><aside class="admin-sidebar">
+<div class="brand"><strong>Rcaster</strong><span>(2RTK NTRIP Caster)</span></div>
+<section id="account" class="sidebar-card" hidden><p id="account-name"></p><p><span id="connection-status" role="status" aria-live="polite"></span></p><p id="data-freshness" role="status" aria-live="polite"></p><p id="read-only" hidden><strong>Read-only service session.</strong> Mutations are disabled.</p><button id="logout" onclick="logout()">Sign out</button></section>
+<nav id="admin-nav" aria-label="Admin pages" hidden>
+<a href="#/overview" data-route="overview" data-admin-i18n="nav.overview">Overview</a><a href="#/sources" data-route="sources" data-admin-i18n="nav.sources">Sources</a><a href="#/users" data-route="users" data-admin-i18n="nav.users">Users</a><a href="#/mountpoints" data-route="mountpoints" data-admin-i18n="nav.mountpoints">Mountpoints</a><a href="#/near" data-route="near" data-admin-i18n="nav.near">Sessions &amp; NEAR</a><a href="#/security" data-route="security" data-admin-i18n="nav.security">Access Security</a><a href="#/operations" data-route="operations" data-admin-i18n="nav.operations">Configuration &amp; Operations</a><a href="#/upgrade" data-route="upgrade" data-admin-i18n="nav.upgrade">Rolling Upgrade</a><a href="#/pki" data-route="pki" data-admin-i18n="nav.pki">PKI</a><a href="#/audit" data-route="audit" data-admin-i18n="nav.audit">Audit</a>
+</nav>
+<div class="sidebar-brand-meta"><span>版本 __RCASTER_VERSION__</span><a href="https://2RTK.com" target="_blank" rel="noopener noreferrer">2RTK.com</a><a href="mailto:i@jia.im">i@jia.im</a></div>
+</aside>
+<main>
+<div class="page" data-page="overview"><div class="page-heading"><h2 data-admin-i18n="page.overview.title">Overview</h2><p data-admin-i18n="page.overview.description">Cluster state, relays, versions and maintenance.</p></div>
+<section><h3>Cluster</h3><div id="cluster" class="stat-grid"></div></section><section><h3>Relays</h3><table><thead><tr><th>Mountpoint</th><th>Subscribers</th></tr></thead><tbody id="relays"></tbody></table></section><section><h3>Versions</h3><div id="versions-summary" class="stat-grid"></div><table><thead><tr><th>Caster</th><th>Version</th><th>Healthy</th><th>Maintenance</th><th>Started</th></tr></thead><tbody id="versions"></tbody></table></section><section><h3>Maintenance</h3><div id="maintenance" class="stat-grid"></div><p class="write-control"><button data-action-key="maintenance-enable" onclick="setMaintenance(true)">Enter maintenance</button><button data-action-key="maintenance-disable" onclick="setMaintenance(false)">Leave maintenance</button></p></section>
+</div>
+<div class="page" data-page="sources" hidden><div class="page-heading"><h2 data-admin-i18n="page.sources.title">Online base stations</h2><p data-admin-i18n="page.sources.description">Live online base stations, validation, health and lifecycle events.</p></div>
+<section><h3>Online base station filters</h3><div class="filter-bar"><label>名称 <input id="source-name" placeholder="挂载点名称"></label><label>格式 <input id="source-format" placeholder="例如 RTCM 3.2"></label><label>校验结果 <select id="source-validation"><option value="">全部</option><option value="pass">通过</option><option value="warn">警告</option><option value="fail">失败</option></select></label><label>节点 ID <input id="source-caster" placeholder="core-a"></label><label>格式一致性 <select id="source-mismatch"><option value="">不限</option><option value="true">不一致</option><option value="false">一致</option></select></label><label>MSM 版本 <input id="source-msm" type="number" min="1" max="7" placeholder="1-7"></label><button onclick="loadSources()">应用筛选</button><button onclick="resetSourceFilters()">清空</button></div><h3>Online base stations</h3><table><thead><tr><th>Mountpoint</th><th>Owner</th><th>Source IP</th><th>Software / model</th><th>NTRIP</th><th>Connected</th><th>Format</th><th>Details</th><th>Caster</th><th>Validation</th><th>MSM</th><th>Action</th></tr></thead><tbody id="sources"></tbody></table></section>
+<section><h3>Live monitor</h3><button id="live-retry" hidden onclick="retrySourceMonitor()">Retry live</button><div id="source-health" class="sat-monitor-empty">Select Live on a base station.</div></section><section><h3>Online base station events</h3><table><thead><tr><th>Timestamp</th><th>Mountpoint</th><th>Event</th><th>Reason</th><th>Caster</th></tr></thead><tbody id="source-events"></tbody></table></section>
+</div>
+<div class="page" data-page="users" hidden><div class="page-heading"><h2 data-admin-i18n="page.users.title">Users</h2><p data-admin-i18n="page.users.description">Create, edit and control shared user accounts.</p></div>
+<section><h3>Users</h3><div class="filter-bar"><label><span data-admin-i18n="user.search">Search users</span><input id="user-search" placeholder="username"></label><button id="user-search-button" onclick="applyUserSearch()" data-admin-i18n="user.searchButton">Search</button><button id="user-search-clear" onclick="clearUserSearch()" data-admin-i18n="user.clearSearch">Clear</button></div><p class="write-control"><strong id="user-mode" data-admin-i18n="user.new">New user</strong><button id="user-cancel" onclick="resetUser()">Cancel</button><input id="user-id" type="hidden"><input id="user-name" aria-label="Username" aria-describedby="user-validation" maxlength="32" pattern="[A-Za-z][A-Za-z0-9]{2,31}" placeholder="username"><input id="user-password" aria-label="Password" type="password" aria-describedby="user-validation" minlength="4" maxlength="64" placeholder="password (blank to keep)"><select id="user-role" aria-label="Role"><option value="user">user</option><option value="admin">admin</option></select><button id="user-save" data-action-key="user-save" onclick="saveUser()">Save user</button><small class="field-help" data-admin-i18n="help.username">3–32 characters; English letters and digits only; must start with a letter.</small><small class="field-help" data-admin-i18n="help.password">Passwords: 4–64 printable ASCII characters; numbers-only passwords are allowed; other passwords are checked for common patterns.</small><small id="user-validation" role="alert"></small><details id="user-permissions" class="advanced-settings" hidden><summary data-admin-i18n="permissions.title">Account status and permissions (edit only)</summary><div class="write-control"><label><input id="user-enabled" type="checkbox" checked><span data-admin-i18n="field.enabled">enabled</span></label><label><input id="user-ntrip-enabled" type="checkbox" checked> NTRIP</label><label><input id="user-web-enabled" type="checkbox" checked> Web</label></div></details></p><table><thead><tr><th>Username</th><th>Status</th><th>Role</th><th>Enabled</th><th>NTRIP</th><th>Web</th><th>Online time</th><th>IP address</th><th>Action</th></tr></thead><tbody id="users"></tbody></table><div class="pager-bar"><button id="user-page-prev" onclick="changeUserPage(-1)" data-admin-i18n="pager.prev">Previous</button><span id="user-page-status"></span><button id="user-page-next" onclick="changeUserPage(1)" data-admin-i18n="pager.next">Next</button></div></section></div>
+<div class="page" data-page="mountpoints" hidden><div class="page-heading"><h2 data-admin-i18n="page.mountpoints.title">Mountpoints</h2><p data-admin-i18n="page.mountpoints.description">Create, edit and control shared mountpoints.</p></div>
+<section><h3>Mountpoints</h3><div class="filter-bar"><label><span data-admin-i18n="mount.search">Search mountpoints</span><input id="mount-search" placeholder="mountpoint"></label><button id="mount-search-button" onclick="applyMountSearch()" data-admin-i18n="user.searchButton">Search</button><button id="mount-search-clear" onclick="clearMountSearch()" data-admin-i18n="user.clearSearch">Clear</button></div><p class="write-control"><strong id="mount-mode" data-admin-i18n="mount.new">New mountpoint</strong><button id="mount-cancel" onclick="resetMount()">Cancel</button><input id="mount-name" aria-label="Mountpoint" aria-describedby="mount-validation" maxlength="64" pattern="[A-Za-z0-9]{3,64}" placeholder="mountpoint"><input id="mount-owner" aria-label="Owner username" aria-describedby="mount-validation" placeholder="owner username (blank: admin)"><input id="mount-password" aria-label="NTRIP1 upload password" type="password" minlength="4" maxlength="64" placeholder="upload password (blank to keep)"><button id="mount-save" data-action-key="mount-save" onclick="saveMount()">Save mountpoint</button><small class="field-help" data-admin-i18n="mount.help">Mountpoints support NTRIP 1.0 and 2.0. Leave owner blank to bind the admin account.</small><small id="mount-validation" role="alert"></small><details id="mount-status" class="advanced-settings" hidden><summary data-admin-i18n="status.title">Mountpoint status and publication (edit only)</summary><div class="write-control"><label><input id="mount-enabled" type="checkbox" checked><span data-admin-i18n="field.enabled">enabled</span></label><label><input id="mount-advertise" type="checkbox" checked><span data-admin-i18n="field.advertise">advertise</span></label></div></details><details class="advanced-settings"><summary data-admin-i18n="advanced.title">Advanced settings (optional)</summary><div class="write-control"><input id="mount-region" aria-label="Region" placeholder="region"><input id="mount-latitude" aria-label="Latitude" aria-describedby="mount-validation" type="number" step="any" placeholder="latitude"><input id="mount-longitude" aria-label="Longitude" aria-describedby="mount-validation" type="number" step="any" placeholder="longitude"><input id="mount-radius" aria-label="Coverage radius (m)" aria-describedby="mount-validation" type="number" min="0" step="any" placeholder="coverage radius (m)"><input id="mount-str-fields" aria-label="STR fields JSON" aria-describedby="mount-validation" placeholder="STR fields JSON"><input id="mount-source-expectation" aria-label="Source expectation JSON" aria-describedby="mount-validation" placeholder="source expectation JSON"></div><small class="field-help" data-admin-i18n="advanced.help">Coordinates are optional. A live source can provide position from RTCM 1005. Source expectation blank means no format/MSM restriction.</small></details></p><table><thead><tr><th>Mountpoint</th><th>Owner</th><th>Auth</th><th>Enabled</th><th>Region</th><th>Radius</th><th>Caster</th><th>Status</th><th>Connected</th><th>IP address</th><th>Software / model</th><th>Action</th></tr></thead><tbody id="mountpoints"></tbody></table><div class="pager-bar"><button id="mount-page-prev" onclick="changeMountPage(-1)" data-admin-i18n="pager.prev">Previous</button><span id="mount-page-status"></span><button id="mount-page-next" onclick="changeMountPage(1)" data-admin-i18n="pager.next">Next</button></div></section>
+</div>
+<div class="page" data-page="near" hidden><div class="page-heading"><h2 data-admin-i18n="page.near.title">Sessions &amp; NEAR</h2><p data-admin-i18n="page.near.description">Live sessions and the cluster-wide virtual nearest-source mountpoint.</p></div>
+<section><h3>NEAR virtual mountpoint</h3><p class="write-control"><input id="near-mountpoint" aria-label="Cluster NEAR mountpoint" placeholder="AUTO_NEAR"><button id="near-mountpoint-save" data-action-key="near-mountpoint-save" onclick="saveNearMountpoint()">Save cluster name</button></p><p><small data-admin-i18n="near.sharedHelp">This name is shared by every cluster node. NEAR is read-only and cannot receive base station uploads.</small></p><p id="near-mountpoint-status" role="status" aria-live="polite"></p></section><section><h3>NEAR clients</h3><table><thead><tr><th>Type</th><th>User</th><th>Mountpoint</th><th>Current base station</th><th>Caster</th></tr></thead><tbody id="near-clients"></tbody></table></section><section><h3>Sessions</h3><table><thead><tr><th>Type</th><th>User</th><th>Mountpoint</th><th>Caster</th><th>Source IP</th><th>Software / model</th><th>NTRIP</th><th>Connected</th><th>Action</th></tr></thead><tbody id="sessions"></tbody></table></section>
+</div>
+<div class="page" data-page="security" hidden><div class="page-heading"><h2 data-admin-i18n="page.security.title">Access Security</h2><p data-admin-i18n="page.security.description">API credentials and IP admission rules.</p></div>
+<section id="api-tokens-section"><h3>API tokens</h3><p><input id="api-token-name" aria-label="Token name" placeholder="token name"><select id="api-token-scope" aria-label="Scope"><option value="read">read only</option><option value="write" selected>read + write</option></select><input id="api-token-expiry" aria-label="Expiry seconds" type="number" min="0" placeholder="expiry seconds (optional)"><button id="api-token-create" data-action-key="api-token-create" onclick="createApiToken()">Create token</button></p><pre id="api-token-secret"></pre><table><thead><tr><th>ID</th><th>Name</th><th>Owner</th><th>Scopes</th><th>Expires</th><th>Action</th></tr></thead><tbody id="api-tokens"></tbody></table></section><section><h3>Blacklist</h3><p class="write-control"><input id="bl-id" aria-label="Rule ID" placeholder="rule id"><input id="bl-cidr" aria-label="CIDR" placeholder="CIDR"><input id="bl-quota" aria-label="Quota" type="number" value="0" style="width:90px"><input id="bl-description" aria-label="Description" placeholder="description"><button id="blacklist-save" data-action-key="blacklist-save" onclick="addBlacklist()">Add rule</button></p><table><thead><tr><th>ID</th><th>CIDR</th><th>Quota</th><th>Enabled</th><th>Action</th></tr></thead><tbody id="blacklist"></tbody></table></section>
+</div>
+<div class="page" data-page="operations" hidden><div class="page-heading"><h2 data-admin-i18n="page.operations.title">Configuration &amp; Operations</h2><p data-admin-i18n="page.operations.description">Review shared configuration, inspect operations and run previewed batch actions.</p></div>
+<section><h3>Configuration</h3><pre id="config-status">-</pre><textarea id="config-json" aria-label="Caster configuration JSON" spellcheck="false"></textarea><p class="write-control"><button id="config-preview" data-action-key="config-preview" onclick="previewConfig()">Preview changes</button><button id="config-apply" data-action-key="config-apply" onclick="saveConfig()" hidden>Apply config</button><button id="config-reload" data-action-key="config-reload" onclick="reloadConfig()">Reload config</button></p><pre id="config-diff" aria-live="polite"></pre><table><thead><tr><th>Generation</th><th>Revision</th><th>Online base station health</th></tr></thead><tbody id="config-revisions"></tbody></table></section><section><h3>Operation lookup</h3><p class="write-control"><input id="operation-id" aria-label="Operation ID" placeholder="operation id"><button onclick="loadOperation()">Load operation</button><button id="operation-cancel" data-action-key="operation-cancel" onclick="controlOperation('cancel')">Cancel operation</button><button id="operation-retry" data-action-key="operation-retry" onclick="controlOperation('retry')">Retry operation</button></p><pre id="operation">-</pre></section><section class="write-control"><h3>Batch operations</h3><select id="batch-action" aria-label="Batch action"><option value="users.disable">Disable users</option><option value="users.delete">Delete users</option><option value="mountpoints.disable">Disable mountpoints</option><option value="mountpoints.change_owner">Change mountpoint owner (mountpoint=owner)</option><option value="sessions.drop">Drop sessions</option></select><textarea id="batch-targets" aria-label="Batch targets" placeholder="one target per line; owner migration uses mountpoint=owner"></textarea><p><button id="batch-preview" data-action-key="batch-preview" onclick="previewBatchDisable()">Preview</button><button id="batch-disable-start" data-action-key="batch-start" onclick="startBatchDisable()" hidden>Start operation</button></p><pre id="batch-operation">-</pre></section>
+</div>
+<div class="page" data-page="upgrade" hidden><div class="page-heading"><h2 data-admin-i18n="page.upgrade.title">Rolling Upgrade</h2><p data-admin-i18n="page.upgrade.description">Preview, approve, monitor and roll back signed upgrades.</p></div>
 <section><h3>Signed rolling upgrade</h3><p class="write-control"><textarea id="upgrade-json" aria-label="Signed upgrade JSON" spellcheck="false" placeholder="Signed upgrade request JSON"></textarea></p><p class="write-control"><button id="upgrade-preview" data-action-key="upgrade-preview" onclick="previewUpgrade()">Preview upgrade</button><button id="upgrade-start" data-action-key="upgrade-start" onclick="startUpgrade()" hidden>Start upgrade</button><input id="upgrade-id" aria-label="Upgrade ID" placeholder="upgrade id"><button onclick="loadUpgrade()">Load upgrade</button><button id="upgrade-approve" data-action-key="upgrade-approve" onclick="controlUpgrade('approve')">Approve</button><button id="upgrade-cancel" data-action-key="upgrade-cancel" onclick="controlUpgrade('cancel')">Cancel</button><button id="upgrade-rollback" data-action-key="upgrade-rollback" onclick="controlUpgrade('rollback')">Rollback</button></p><pre id="upgrade">-</pre></section>
-<section><h3>Audit</h3><table><thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th></tr></thead><tbody id="audit"></tbody></table></section>
+</div>
+<div class="page" data-page="pki" id="pki-page" hidden><div class="page-heading"><h2 data-admin-i18n="page.pki.title">PKI</h2><p data-admin-i18n="page.pki.description">Node enrollment, certificate status, NTRIP TLS import and Issuing CA rotation.</p></div></div>
+<div class="page" data-page="audit" hidden><div class="page-heading"><h2 data-admin-i18n="page.audit.title">Audit</h2><p data-admin-i18n="page.audit.description">Recent administrator and cluster security actions.</p></div><section><h3 data-admin-i18n="section.audit">Audit</h3><p class="field-help">下表只显示最近 50 条；更早的记录在 <code>/var/log/rcaster/audit.jsonl</code> 里，可用 jq 或 grep 检索。</p><table><thead><tr><th>Timestamp</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th></tr></thead><tbody id="audit"></tbody></table></section></div>
+</main></div>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h3 id="confirm-title">Confirm action</h3><p id="confirm-message"></p><pre id="confirm-impact"></pre><p><button id="confirm-cancel" onclick="finishConfirm(false)">Cancel</button><button id="confirm-accept" data-action-key="confirm-accept" onclick="finishConfirm(true)">Continue</button></p></dialog>
-</main><script src="/admin/app.js" defer></script></body></html>"#;
+<script src="/admin/app.js" defer></script></body></html>"##;
 
 const ADMIN_JS: &str = include_str!("admin_app.js");
 
@@ -4181,9 +5701,86 @@ fn parse_revision(value: &str) -> Option<u64> {
         .ok()
 }
 
+fn endpoint_server_name(endpoint: &str) -> Option<String> {
+    let authority = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()?;
+    if let Ok(address) = authority.parse::<std::net::SocketAddr>() {
+        return Some(address.ip().to_string());
+    }
+    authority
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_owned())
+        .or_else(|| Some(authority.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::WebSocketLimiter;
+    use std::{collections::BTreeSet, sync::Arc, time::SystemTime};
+
+    use crate::pki::{NodeRequestSpec, NodeRole, generate_node_request, generate_root_ca};
+    use etcd_client::{Client, ConnectOptions};
+    use rcaster_core::account::{AccountSnapshot, User, UserRole};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+    };
+
+    use super::{
+        Access, AdminState, UserOnlineState, WebSocketLimiter, handle_ntrip_tls_import,
+        handle_pki_join_requests, now_timestamp, response, serve_admin_plain_reloadable,
+        session_cookie, strip_path_segment, user_view,
+    };
+    use crate::{
+        account_directory::AccountDirectory,
+        admin_auth::{AdminAuthKind, AdminIdentity},
+        connections::ConnectionController,
+        health::HealthState,
+        hub::MountpointHub,
+        pki_enrollment::{
+            JoinRequestInput, JoinRequestRecord, load_request, new_activation_secret,
+            store_pending_request,
+        },
+        pki_http::PkiAdminState,
+        web_security::{RequestScheme, scope_request_scheme},
+    };
+
+    #[test]
+    fn user_view_reports_online_duration_and_ips() {
+        let now = now_timestamp().parse::<u64>().expect("timestamp");
+        let user = User {
+            schema_version: 1,
+            mod_revision: 1,
+            user_id: "user-1".to_owned(),
+            username: "surveyor".to_owned(),
+            password_hash: "hash".to_owned(),
+            auth_version: 1,
+            enabled: true,
+            ntrip_enabled: true,
+            web_enabled: true,
+            role: UserRole::User,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        let online = UserOnlineState {
+            session_count: 2,
+            started_at: Some(now.saturating_sub(90)),
+            client_ips: BTreeSet::from(["203.0.113.9".to_owned()]),
+        };
+        let view = user_view(&user, Some(&online));
+        assert_eq!(view["online"], true);
+        assert_eq!(view["online_session_count"], 2);
+        assert!(
+            view["online_seconds"]
+                .as_u64()
+                .is_some_and(|value| value >= 90)
+        );
+        assert_eq!(view["online_ips"][0], "203.0.113.9");
+    }
 
     #[test]
     fn websocket_limiter_caps_and_releases_connections() {
@@ -4194,6 +5791,30 @@ mod tests {
         assert!(limiter.acquire("admin", "C63").is_none());
         drop(slots.into_iter().next());
         assert!(limiter.acquire("admin", "C63").is_some());
+    }
+
+    #[test]
+    fn path_segments_reject_empty_or_crossing_routes() {
+        assert_eq!(
+            strip_path_segment(
+                "/admin/v1/streams/C63/monitor",
+                "/admin/v1/streams/",
+                "/monitor"
+            ),
+            Some("C63")
+        );
+        assert_eq!(
+            strip_path_segment(
+                "/admin/v1/streams/monitor",
+                "/admin/v1/streams/",
+                "/monitor"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_path_segment("/admin/v1/users//sessions", "/admin/v1/users/", "/sessions"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4210,5 +5831,315 @@ mod tests {
             .await
             .expect("second cancel");
         assert!(!*other.cancelled.borrow());
+    }
+
+    #[tokio::test]
+    async fn serve_admin_plain_listener_without_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("admin listener");
+        let address = listener.local_addr().expect("admin address");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let state = AdminState {
+            cluster_id: "standalone".to_owned(),
+            caster_id: "standalone".to_owned(),
+            node_role: None,
+            token: String::new(),
+            ready: Arc::new(HealthState::default()),
+            hub: Arc::new(MountpointHub::new(8).expect("hub")),
+            runtime: None,
+            relays: None,
+            near_mountpoint: None,
+            accounts: AccountDirectory::static_snapshot(AccountSnapshot::default()),
+            relay_tls: None,
+            upgrades: None,
+            proxy_protocol: None,
+            trusted_http_proxy: None,
+            maintenance_state: None,
+            listener_tls: None,
+            config_revision_retention: 200,
+            login_limiter: Default::default(),
+            audit: Default::default(),
+            websockets: Default::default(),
+            connections: Arc::new(ConnectionController::default()),
+            auth_limiter: Default::default(),
+            pki_admin: None,
+        };
+        let server = tokio::spawn(serve_admin_plain_reloadable(listener, state, async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let mut stream = TcpStream::connect(address).await.expect("connect admin");
+        stream
+            .write_all(b"GET /admin/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .await
+            .expect("read response");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("RCaster Admin"));
+        assert!(!response.contains("Strict-Transport-Security"));
+
+        let _ = shutdown_tx.send(());
+        server.await.expect("admin task").expect("admin result");
+    }
+
+    #[tokio::test]
+    async fn plaintext_admin_response_omits_hsts_and_secure_cookie() {
+        scope_request_scheme(RequestScheme::Http, async {
+            let cookie = session_cookie("secret", 60);
+            assert!(!cookie.contains("Secure"));
+            let response =
+                String::from_utf8(response(200, serde_json::json!({}))).expect("response");
+            assert!(!response.contains("Strict-Transport-Security"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn administrator_can_approve_a_pending_join_request() {
+        let cluster = format!(
+            "admin-pki-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let mut client = Client::connect(
+            [std::env::var("RCASTER_ETCD_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:2379".to_owned())],
+            Some(ConnectOptions::new()),
+        )
+        .await
+        .expect("etcd");
+        let spec = NodeRequestSpec {
+            cluster_id: cluster.clone(),
+            caster_id: "edge-01".to_owned(),
+            role: NodeRole::Edge,
+            hostnames: vec!["edge-01.example.test".to_owned()],
+            ips: Vec::new(),
+        };
+        let node = generate_node_request(&spec).expect("CSR");
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            .min(i64::MAX as u64) as i64;
+        let (record, request_id) = JoinRequestRecord::pending(
+            JoinRequestInput {
+                cluster_id: cluster.clone(),
+                caster_id: "edge-01".to_owned(),
+                role: NodeRole::Edge,
+                hostnames: spec.hostnames,
+                ips: spec.ips,
+                csr_pem: node.csr_pem,
+                version: "0.1.0".to_owned(),
+            },
+            &new_activation_secret(),
+            None,
+            std::time::Duration::from_secs(1800),
+            now,
+        )
+        .expect("pending");
+        store_pending_request(&mut client, &record)
+            .await
+            .expect("store");
+        let state = AdminState {
+            cluster_id: cluster.clone(),
+            caster_id: "core-01".to_owned(),
+            node_role: Some("core"),
+            token: String::new(),
+            ready: Arc::new(HealthState::default()),
+            hub: Arc::new(MountpointHub::new(8).expect("hub")),
+            runtime: None,
+            relays: None,
+            near_mountpoint: None,
+            accounts: AccountDirectory::static_snapshot(AccountSnapshot::default()),
+            relay_tls: None,
+            upgrades: None,
+            proxy_protocol: None,
+            trusted_http_proxy: None,
+            maintenance_state: None,
+            listener_tls: None,
+            config_revision_retention: 200,
+            login_limiter: Default::default(),
+            audit: Default::default(),
+            websockets: Default::default(),
+            connections: Arc::new(ConnectionController::default()),
+            auth_limiter: Default::default(),
+            pki_admin: Some(PkiAdminState {
+                client: client.clone(),
+                cluster_id: cluster.clone(),
+                public_tls_certificate: None,
+                public_tls_private_key: None,
+            }),
+        };
+        let access = Access::Admin(AdminIdentity {
+            user_id: "admin-id".to_owned(),
+            username: "admin".to_owned(),
+            auth_version: 1,
+            scopes: vec!["admin:write".to_owned()],
+            expires_at: None,
+            kind: AdminAuthKind::Session,
+            session_id: Some("session".to_owned()),
+            csrf_token: Some("csrf".to_owned()),
+        });
+        let response = handle_pki_join_requests(
+            &state,
+            &access,
+            "POST",
+            &format!("/admin/v1/pki/join-requests/{request_id}/approve"),
+            "",
+        )
+        .await
+        .expect("approve response");
+        let response_text = String::from_utf8_lossy(&response);
+        assert!(
+            response_text.starts_with("HTTP/1.1 200 OK"),
+            "{response_text}"
+        );
+        let stored = load_request(&mut client, &cluster, &request_id)
+            .await
+            .expect("load")
+            .expect("request");
+        assert_eq!(
+            stored.record.state,
+            crate::pki_enrollment::EnrollmentState::Approved
+        );
+
+        let duplicate_spec = NodeRequestSpec {
+            cluster_id: cluster.clone(),
+            caster_id: "edge-01".to_owned(),
+            role: NodeRole::Edge,
+            hostnames: vec!["edge-01.example.test".to_owned()],
+            ips: Vec::new(),
+        };
+        let duplicate_node = generate_node_request(&duplicate_spec).expect("duplicate CSR");
+        let (duplicate, duplicate_id) = JoinRequestRecord::pending(
+            JoinRequestInput {
+                cluster_id: cluster.clone(),
+                caster_id: "edge-01".to_owned(),
+                role: NodeRole::Edge,
+                hostnames: duplicate_spec.hostnames,
+                ips: duplicate_spec.ips,
+                csr_pem: duplicate_node.csr_pem,
+                version: "0.1.0".to_owned(),
+            },
+            &new_activation_secret(),
+            None,
+            std::time::Duration::from_secs(1800),
+            now,
+        )
+        .expect("duplicate pending");
+        store_pending_request(&mut client, &duplicate)
+            .await
+            .expect("store duplicate");
+        let response = handle_pki_join_requests(
+            &state,
+            &access,
+            "POST",
+            &format!("/admin/v1/pki/join-requests/{duplicate_id}/approve"),
+            "",
+        )
+        .await
+        .expect("duplicate approve response");
+        let response_text = String::from_utf8_lossy(&response);
+        assert!(
+            response_text.starts_with("HTTP/1.1 409 Conflict"),
+            "{response_text}"
+        );
+        assert!(response_text.contains("IDENTITY_CONFLICT"));
+        let duplicate = load_request(&mut client, &cluster, &duplicate_id)
+            .await
+            .expect("load duplicate")
+            .expect("duplicate request");
+        assert_eq!(
+            duplicate.record.state,
+            crate::pki_enrollment::EnrollmentState::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn ntrip_tls_import_rejects_self_signed_certificate() {
+        let directory = std::env::temp_dir().join(format!(
+            "rcaster-admin-ntrip-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("public TLS dir");
+        let root = generate_root_ca("ntrip-import").expect("root");
+        let client = Client::connect(
+            [std::env::var("RCASTER_ETCD_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:2379".to_owned())],
+            Some(ConnectOptions::new()),
+        )
+        .await
+        .expect("etcd");
+        let state = AdminState {
+            cluster_id: "ntrip-import".to_owned(),
+            caster_id: "core-01".to_owned(),
+            node_role: Some("core"),
+            token: String::new(),
+            ready: Arc::new(HealthState::default()),
+            hub: Arc::new(MountpointHub::new(8).expect("hub")),
+            runtime: None,
+            relays: None,
+            near_mountpoint: None,
+            accounts: AccountDirectory::static_snapshot(AccountSnapshot::default()),
+            relay_tls: None,
+            upgrades: None,
+            proxy_protocol: None,
+            trusted_http_proxy: None,
+            maintenance_state: None,
+            listener_tls: None,
+            config_revision_retention: 200,
+            login_limiter: Default::default(),
+            audit: Default::default(),
+            websockets: Default::default(),
+            connections: Arc::new(ConnectionController::default()),
+            auth_limiter: Default::default(),
+            pki_admin: Some(PkiAdminState {
+                client,
+                cluster_id: "ntrip-import".to_owned(),
+                public_tls_certificate: Some(directory.join("fullchain.pem")),
+                public_tls_private_key: Some(directory.join("private-key.pem")),
+            }),
+        };
+        let access = Access::Admin(AdminIdentity {
+            user_id: "admin-id".to_owned(),
+            username: "admin".to_owned(),
+            auth_version: 1,
+            scopes: vec!["cluster:pki".to_owned()],
+            expires_at: None,
+            kind: AdminAuthKind::Session,
+            session_id: Some("session".to_owned()),
+            csrf_token: Some("csrf".to_owned()),
+        });
+        let body = serde_json::json!({
+            "certificate_pem": root.certificate_pem,
+            "private_key_pem": root.private_key_pem,
+            "expected_names": ["ntrip.example.test"],
+        })
+        .to_string();
+        let response = scope_request_scheme(
+            RequestScheme::Https,
+            handle_ntrip_tls_import(&state, &access, "POST", &body),
+        )
+        .await
+        .expect("NTRIP import response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request"),
+            "{response}"
+        );
+        assert!(response.contains("NTRIP_TLS_INVALID"), "{response}");
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

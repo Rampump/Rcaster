@@ -54,6 +54,7 @@ pub use crate::auth::{
 
 const SOURCE_READ_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_TRAILER_BYTES: usize = 4096;
+const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct NtripServerConfig {
@@ -245,7 +246,14 @@ where
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
-                let (mut stream, peer) = accepted?;
+                let (mut stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if is_transient_accept_error(&error) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if config.metrics.as_ref().is_some_and(|health| !health.is_ready()) {
                     drop(stream);
                     continue;
@@ -319,7 +327,14 @@ where
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
-                let (mut stream, peer) = accepted?;
+                let (mut stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) if is_transient_accept_error(&error) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if config.metrics.as_ref().is_some_and(|health| !health.is_ready()) {
                     drop(stream);
                     continue;
@@ -445,16 +460,21 @@ where
         match parsed.request {
             Request::Sourcetable(request) => {
                 let body = sourcetable(&sourcetable_records(&hub, &config).await);
+                let date = http_date_now();
                 let keep_alive = request
                     .headers
                     .get("connection")
                     .is_some_and(|value| value.eq_ignore_ascii_case("keep-alive"));
                 let response = match request.version {
-                    NtripVersion::One => Response::Ntrip1Sourcetable { body: &body },
+                    NtripVersion::One => Response::Ntrip1Sourcetable {
+                        server_version: env!("CARGO_PKG_VERSION"),
+                        date: &date,
+                        body: &body,
+                    },
                     NtripVersion::Two => Response::Ntrip2Sourcetable {
                         server_version: env!("CARGO_PKG_VERSION"),
-                        date: &http_date_now(),
-                        content_type: "gnss/sourcetable",
+                        date: &date,
+                        content_type: "text/plain",
                         body: &body,
                         keep_alive,
                     },
@@ -467,6 +487,9 @@ where
                 }
             }
             Request::Subscribe(request) => {
+                let is_near_mountpoint = effective_near_mountpoint(&config)
+                    .await
+                    .is_some_and(|mountpoint| mountpoint == request.mountpoint);
                 let ip_denied = if let Some(runtime) = &config.cluster_runtime {
                     runtime.is_ip_denied(remote_ip).await
                 } else {
@@ -489,10 +512,13 @@ where
                             }
                         });
                         Some(
-                            match authorizer
-                                .authorize_client(&request.mountpoint, credentials)
-                                .await
-                            {
+                            match if is_near_mountpoint {
+                                authorizer.authorize_virtual_client(credentials).await
+                            } else {
+                                authorizer
+                                    .authorize_client(&request.mountpoint, credentials)
+                                    .await
+                            } {
                                 Ok(user) => {
                                     auth_success(&config, &auth_key).await;
                                     user
@@ -509,11 +535,7 @@ where
                     } else {
                         None
                     };
-                let near = config
-                    .near
-                    .as_ref()
-                    .filter(|near| near.mountpoint == request.mountpoint)
-                    .cloned();
+                let near = config.near.as_ref().filter(|_| is_near_mountpoint).cloned();
                 let receiver = if near.is_some() {
                     None
                 } else {
@@ -776,10 +798,9 @@ async fn serve_source<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if config
-        .near
-        .as_ref()
-        .is_some_and(|near| near.mountpoint == request.mountpoint())
+    if effective_near_mountpoint(&config)
+        .await
+        .is_some_and(|mountpoint| mountpoint == request.mountpoint())
     {
         return send_status(&mut stream, version, 403, None).await;
     }
@@ -821,6 +842,7 @@ where
         Err(_) => return send_status(&mut stream, version, 503, Some(5)).await,
     };
     let source_connection_id = connection_id();
+    let source_ip = context.remote_ip.to_string();
     let _permit = if let Some(runtime) = &config.cluster_runtime {
         match runtime
             .admit_source_with_metadata(
@@ -828,6 +850,7 @@ where
                 request.mountpoint(),
                 &source_connection_id,
                 config.session_limiter.max_sessions(&context.user.username),
+                &source_ip,
                 Some(ntrip_version_name(version)),
                 context.software.clone(),
                 context.user.auth_version,
@@ -1520,7 +1543,7 @@ where
 {
     let mut buffer = vec![0_u8; SOURCE_READ_BYTES];
     loop {
-        let read = stream.read(&mut buffer).await?;
+        let read = read_idle(stream, &mut buffer).await?;
         if read == 0 {
             return Ok(());
         }
@@ -1571,7 +1594,7 @@ where
     let mut buffer = vec![0_u8; SOURCE_READ_BYTES.min(remaining.max(1))];
     while remaining > 0 {
         let limit = remaining.min(buffer.len());
-        let read = stream.read(&mut buffer[..limit]).await?;
+        let read = read_idle(stream, &mut buffer[..limit]).await?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1622,7 +1645,7 @@ where
 
     let mut buffer = vec![0_u8; SOURCE_READ_BYTES];
     while !decoder.is_finished() {
-        let read = stream.read(&mut buffer).await?;
+        let read = read_idle(stream, &mut buffer).await?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -1657,7 +1680,7 @@ where
     loop {
         tokio::select! {
             packet = receiver.recv() => match packet {
-                Ok(packet) => stream.write_all(&packet).await?,
+                Ok(packet) => write_idle(&mut stream, &packet).await?,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     hub.record_backlog_kick();
                     return Err(io::Error::new(
@@ -1761,7 +1784,7 @@ where
             indexed_revision = hub.source_revision();
         }
         while let Some(frame) = pending_output.pop_front() {
-            stream.write_all(&frame).await?;
+            write_idle(&mut stream, &frame).await?;
         }
         if let Some(source) = receiver.as_mut() {
             let mut source_closed = false;
@@ -1812,7 +1835,7 @@ where
                                 .into_iter()
                                 .filter(|frame| frame.format == DataFormat::Rtcm3)
                             {
-                                stream.write_all(&frame.bytes).await?;
+                                write_idle(&mut stream, &frame.bytes).await?;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -2004,13 +2027,10 @@ async fn near_candidates(hub: &MountpointHub, config: &NtripServerConfig) -> Vec
         .map(|near| near.selector.position_ttl_s)
         .unwrap_or_default();
     let records = sourcetable_records(hub, config).await;
+    let near_mountpoint = effective_near_mountpoint(config).await;
     let mut candidates = Vec::new();
     for record in records {
-        if config
-            .near
-            .as_ref()
-            .is_some_and(|near| near.mountpoint == record.mountpoint)
-        {
+        if near_mountpoint.as_deref() == Some(record.mountpoint.as_str()) {
             continue;
         }
         if position_ttl_s > 0
@@ -2105,11 +2125,16 @@ where
         return send_status(stream, version, 503, Some(5)).await;
     }
     let body = sourcetable(mountpoints);
+    let date = http_date_now();
     stream
         .write_all(
-            &Response::Ntrip1Sourcetable { body: &body }
-                .encode()
-                .map_err(invalid_response)?,
+            &Response::Ntrip1Sourcetable {
+                server_version: env!("CARGO_PKG_VERSION"),
+                date: &date,
+                body: &body,
+            }
+            .encode()
+            .map_err(invalid_response)?,
         )
         .await
 }
@@ -2245,6 +2270,7 @@ fn ntrip_version_name(version: NtripVersion) -> String {
 fn software_header(headers: &Headers) -> Option<String> {
     headers
         .get("user-agent")
+        .or_else(|| headers.get("source-agent"))
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| value.chars().take(256).collect())
@@ -2271,31 +2297,36 @@ async fn sourcetable_records(hub: &MountpointHub, config: &NtripServerConfig) ->
                 .is_some_and(|mountpoint| mountpoint.enabled && mountpoint.advertise)
         });
     }
+    let near_mountpoint = effective_near_mountpoint(config).await;
     let near_record = config
         .near
         .as_ref()
         .filter(|near| near.advertise)
-        .map(|near| {
-            by_mountpoint.remove(&near.mountpoint);
+        .zip(near_mountpoint)
+        .map(|(_, mountpoint)| {
+            by_mountpoint.remove(&mountpoint);
             StrRecord {
-                mountpoint: near.mountpoint.clone(),
+                mountpoint,
                 identifier: "NEAR".to_owned(),
                 format: "RTCM 3".to_owned(),
                 format_details: "1005,1074,1084,1094,1124".to_owned(),
                 carrier: "2".to_owned(),
                 navigation_system: "GPS+GLO+GAL+BDS+QZS".to_owned(),
-                network: "RCaster".to_owned(),
-                country: "XXX".to_owned(),
+                network: "2RTK.com".to_owned(),
+                country: "CHN".to_owned(),
                 latitude: "0".to_owned(),
                 longitude: "0".to_owned(),
                 nmea: "1".to_owned(),
                 solution: "0".to_owned(),
-                generator: "RCaster".to_owned(),
+                generator: format!("Rcaster {}", env!("CARGO_PKG_VERSION")),
                 compression: "none".to_owned(),
                 authentication: "N".to_owned(),
                 fee: "N".to_owned(),
                 bitrate: "0".to_owned(),
-                misc: "virtual=near".to_owned(),
+                misc: format!(
+                    "virtual=near Rcaster/{} i@jia.im",
+                    env!("CARGO_PKG_VERSION")
+                ),
             }
         });
     let mut records = by_mountpoint.into_values().collect::<Vec<_>>();
@@ -2305,9 +2336,22 @@ async fn sourcetable_records(hub: &MountpointHub, config: &NtripServerConfig) ->
     records
 }
 
+async fn effective_near_mountpoint(config: &NtripServerConfig) -> Option<String> {
+    let near = config.near.as_ref()?;
+    if let Some(runtime) = &config.cluster_runtime
+        && let Some(snapshot) = runtime.config_snapshot().await
+    {
+        return Some(snapshot.config.near_mountpoint);
+    }
+    Some(near.mountpoint.clone())
+}
+
 fn sourcetable(mountpoints: &[StrRecord]) -> String {
-    let mut body = String::from(
-        "CAS;CHN;RCaster;0;0;GNSS correction caster;\r\nNET;RCaster;RCaster;CHN;0;0;https://localhost;\r\n",
+    let mut body = format!(
+        "CAS;2RTK.com;2101;Rcaster {};2RTK.com;0;CHN;0;0;2RTK.com;2101;https://2RTK.com\r\n\
+         NET;2RTK.com;Rcaster {};B;CHN;https://2RTK.com;https://2RTK.com;i@jia.im;none\r\n",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION")
     );
     for record in mountpoints {
         body.push_str(&record.to_line());
@@ -2370,6 +2414,17 @@ fn invalid_response(error: impl fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+pub(crate) fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+    ) || matches!(error.raw_os_error(), Some(23 | 24 | 10024))
+}
+
 fn invalid_hub(error: HubError) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -2378,13 +2433,73 @@ fn invalid_chunk(error: impl fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+async fn read_idle<S>(stream: &mut S, buffer: &mut [u8]) -> io::Result<usize>
+where
+    S: AsyncRead + Unpin,
+{
+    timeout(DATA_IDLE_TIMEOUT, stream.read(buffer))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "data read timed out"))?
+}
+
+async fn write_idle<S>(stream: &mut S, data: &[u8]) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    timeout(DATA_IDLE_TIMEOUT, stream.write_all(data))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "data write timed out"))?
+}
+
 #[cfg(test)]
 mod tests {
-    use super::http_date;
+    use super::{http_date, is_transient_accept_error, software_header, sourcetable};
+    use rcaster_core::ntrip::{Request, parse_head};
+    use std::io;
 
     #[test]
     fn formats_known_http_dates() {
         assert_eq!(http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
         assert_eq!(http_date(1_795_341_600), "Sun, 22 Nov 2026 10:00:00 GMT");
+    }
+
+    #[test]
+    fn classifies_connection_level_accept_failures_as_transient() {
+        for error in [
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            io::Error::from(io::ErrorKind::ConnectionReset),
+            io::Error::from(io::ErrorKind::Interrupted),
+            io::Error::from(io::ErrorKind::WouldBlock),
+            io::Error::from_raw_os_error(24),
+        ] {
+            assert!(is_transient_accept_error(&error));
+        }
+        assert!(!is_transient_accept_error(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+    }
+
+    #[test]
+    fn source_agent_is_used_when_user_agent_is_absent() {
+        let parsed = parse_head(b"SOURCE secret /C63\r\nSource-Agent: NTRIP 2RTKserver\r\n\r\n")
+            .expect("source request");
+        let Request::SourceV1(request) = parsed.request else {
+            panic!("expected NTRIP 1 source request");
+        };
+        assert_eq!(
+            software_header(&request.headers).as_deref(),
+            Some("NTRIP 2RTKserver")
+        );
+    }
+
+    #[test]
+    fn sourcetable_uses_public_brand_and_version() {
+        let body = sourcetable(&[]);
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(body.contains(&format!("CAS;2RTK.com;2101;Rcaster {version};")));
+        assert!(body.contains(&format!("NET;2RTK.com;Rcaster {version};")));
+        assert!(body.contains("https://2RTK.com"));
+        assert!(body.contains("i@jia.im"));
+        assert!(body.ends_with("ENDSOURCETABLE\r\n"));
     }
 }

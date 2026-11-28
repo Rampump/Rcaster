@@ -222,7 +222,7 @@ impl LocalSessionLimiter {
     }
 
     pub fn is_ip_denied(&self, remote_ip: IpAddr) -> bool {
-        self.inner.ip_quota(remote_ip) == 0
+        self.inner.ip_quota(remote_ip.to_canonical()) == 0
     }
 
     pub fn max_sessions(&self, username: &str) -> usize {
@@ -241,7 +241,7 @@ impl LocalSessionLimiter {
     }
 
     pub fn max_ip_sessions(&self, remote_ip: IpAddr) -> Option<usize> {
-        let quota = self.inner.ip_quota(remote_ip);
+        let quota = self.inner.ip_quota(remote_ip.to_canonical());
         (quota >= 0).then_some(quota as usize)
     }
 
@@ -266,8 +266,9 @@ impl LocalSessionLimiter {
                 .copied()
                 .unwrap_or(self.inner.config.default_max_sessions)
         });
+        let remote_ip = request.remote_ip.to_canonical();
         let ip_quota = (request.kind == SessionKind::Client)
-            .then(|| ip_quota_override.unwrap_or_else(|| self.inner.ip_quota(request.remote_ip)));
+            .then(|| ip_quota_override.unwrap_or_else(|| self.inner.ip_quota(remote_ip)));
 
         if user_quota.is_some_and(|quota| quota == 0) || ip_quota.is_some_and(|quota| quota == 0) {
             return Err(SessionLimitError::Exceeded);
@@ -286,7 +287,7 @@ impl LocalSessionLimiter {
         if let Some(quota) = ip_quota
             && quota > 0
         {
-            let count = ips.entry(request.remote_ip).or_default();
+            let count = ips.entry(remote_ip).or_default();
             if *count >= quota as u32 {
                 return Err(SessionLimitError::Exceeded);
             }
@@ -297,8 +298,8 @@ impl LocalSessionLimiter {
             user.user_id.to_owned()
         });
         let remote_ip = ip_quota.filter(|quota| *quota != -1).map(|_| {
-            *ips.entry(request.remote_ip).or_default() += 1;
-            request.remote_ip
+            *ips.entry(remote_ip).or_default() += 1;
+            remote_ip
         });
 
         Ok(SessionPermit {
@@ -462,6 +463,7 @@ fn default_max_ip_sessions() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
     use std::net::{IpAddr, Ipv4Addr};
@@ -509,5 +511,18 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_addresses_use_ipv4_rules() {
+        let limiter = LocalSessionLimiter::new(SessionLimitConfig {
+            default_max_sessions: 10,
+            per_username: BTreeMap::new(),
+            default_max_ip_sessions: 10,
+            per_ip: BTreeMap::from([("192.0.2.0/24".to_owned(), 0)]),
+        })
+        .expect("session limiter");
+        let mapped = "::ffff:192.0.2.10".parse().expect("mapped IPv4 address");
+        assert!(limiter.is_ip_denied(mapped));
     }
 }

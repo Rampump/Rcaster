@@ -1484,7 +1484,8 @@ fn valid_nmea(line: &[u8]) -> bool {
     let Some(checksum_start) = line.iter().rposition(|byte| *byte == b'*') else {
         return false;
     };
-    if !line.starts_with(b"$")
+    if !line.is_ascii()
+        || !line.starts_with(b"$")
         || checksum_start + 3 != line.len()
         || !line[checksum_start + 1..].iter().all(u8::is_ascii_hexdigit)
     {
@@ -1516,9 +1517,9 @@ fn is_correction_message(message_type: u16) -> bool {
 }
 
 fn parse_rtcm3_position(payload: &[u8]) -> Option<GeoPosition> {
-    let x = signed_bits(payload, 31, 38)? as f64 * 0.0001;
-    let y = signed_bits(payload, 69, 38)? as f64 * 0.0001;
-    let z = signed_bits(payload, 107, 38)? as f64 * 0.0001;
+    let x = signed_bits(payload, 34, 38)? as f64 * 0.0001;
+    let y = signed_bits(payload, 74, 38)? as f64 * 0.0001;
+    let z = signed_bits(payload, 114, 38)? as f64 * 0.0001;
     Some(ecef_to_position(x, y, z))
 }
 
@@ -1632,7 +1633,7 @@ fn parse_nmea_gsv(line: &[u8]) -> Option<Vec<NmeaSatellite>> {
     if !sentence.ends_with("GSV") || sentence.len() < 6 {
         return None;
     }
-    let system = &sentence[1..3];
+    let system = sentence.get(1..3).filter(|value| value.is_ascii())?;
     fields.next()?;
     fields.next()?;
     fields.next()?;
@@ -1645,8 +1646,12 @@ fn parse_nmea_gsv(line: &[u8]) -> Option<Vec<NmeaSatellite>> {
         let Some(prn) = chunk[0].parse::<u16>().ok() else {
             break;
         };
-        let elevation_deg = chunk[1].parse::<u8>().unwrap_or_default();
-        let azimuth_deg = chunk[2].parse::<u16>().unwrap_or_default();
+        let Ok(elevation_deg) = chunk[1].parse::<u8>() else {
+            break;
+        };
+        let Ok(azimuth_deg) = chunk[2].parse::<u16>() else {
+            break;
+        };
         let snr = chunk[3].split('*').next().unwrap_or_default();
         let snr_db = snr.parse::<u8>().ok();
         satellites.push(NmeaSatellite {
@@ -1672,4 +1677,19 @@ fn parse_nmea_coordinate(value: &str, hemisphere: &str) -> Option<i32> {
         result = -result;
     }
     Some((result * 1e7).round() as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_nmea_gsv;
+
+    #[test]
+    fn non_ascii_nmea_gsv_is_rejected_without_panicking() {
+        let mut line = b"$".to_vec();
+        line.extend_from_slice("€GSV,1,1,00".as_bytes());
+        let checksum = line[1..].iter().fold(0_u8, |value, byte| value ^ byte);
+        line.extend_from_slice(format!("*{checksum:02X}\r\n").as_bytes());
+
+        assert!(parse_nmea_gsv(&line).is_none());
+    }
 }

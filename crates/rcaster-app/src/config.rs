@@ -6,6 +6,7 @@ use std::{
 
 use rcaster_service::{
     hub::HealthThresholds,
+    pki_material::CertificateMaterialManager,
     proxy_protocol::ProxyProtocolConfig,
     public::PublicMapCoordinateSystem,
     session_limit::SessionLimitConfig,
@@ -26,11 +27,15 @@ pub struct StandaloneConfig {
     #[serde(default)]
     pub admin_bind: Option<String>,
     #[serde(default)]
+    pub admin_plain_bind: Option<String>,
+    #[serde(default)]
     pub admin_client_crl: Option<PathBuf>,
     #[serde(default)]
     pub relay_client_crl: Option<PathBuf>,
     #[serde(default)]
     pub public_bind: Option<String>,
+    #[serde(default)]
+    pub public_plain_bind: Option<String>,
     #[serde(default)]
     pub public_map_tiles: Option<PublicMapTilesConfig>,
     pub account_db: PathBuf,
@@ -58,6 +63,8 @@ pub struct StandaloneConfig {
     pub tls_certificate: Option<PathBuf>,
     #[serde(default)]
     pub tls_private_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_expected_names: Vec<String>,
     #[serde(default)]
     pub tls_ocsp_response: Option<PathBuf>,
     #[serde(default)]
@@ -112,6 +119,127 @@ pub struct StandaloneConfig {
     pub upgrade: Option<UpgradeConfigFile>,
     #[serde(default)]
     pub proxy_protocol: Option<ProxyProtocolConfigFile>,
+    #[serde(default)]
+    pub http_proxy: Option<HttpProxyConfigFile>,
+    #[serde(default)]
+    pub pki: Option<PkiConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PkiRole {
+    Core,
+    Edge,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PkiConfig {
+    pub role: PkiRole,
+    pub cluster_id: String,
+    pub caster_id: String,
+    #[serde(default = "default_pki_identity_dir")]
+    pub identity_dir: PathBuf,
+    #[serde(default = "default_pki_trust_bundle")]
+    pub trust_bundle: PathBuf,
+    #[serde(default = "default_pki_root_pin")]
+    pub root_pin_file: PathBuf,
+    #[serde(default = "default_pki_service_token")]
+    pub service_token_file: PathBuf,
+    #[serde(default)]
+    pub hostnames: Vec<String>,
+    #[serde(default)]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub issuer: PkiIssuerConfig,
+    #[serde(default)]
+    pub enrollment: PkiEnrollmentConfig,
+    #[serde(default)]
+    pub renew: PkiRenewConfig,
+    #[serde(default)]
+    pub bootstrap_token_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PkiIssuerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_pki_generation")]
+    pub generation: u32,
+    #[serde(default)]
+    pub certificate_file: Option<PathBuf>,
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+impl Default for PkiIssuerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            generation: default_pki_generation(),
+            certificate_file: None,
+            key_file: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PkiEnrollmentConfig {
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
+    #[serde(default = "default_pki_pending_ttl_s")]
+    pub pending_ttl_s: u64,
+}
+
+impl Default for PkiEnrollmentConfig {
+    fn default() -> Self {
+        Self {
+            bind: None,
+            urls: Vec::new(),
+            require_approval: true,
+            pending_ttl_s: default_pki_pending_ttl_s(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PkiRenewConfig {
+    #[serde(default)]
+    pub bind: Option<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default = "default_pki_renew_lead_days")]
+    pub lead_days: u32,
+    #[serde(default = "default_pki_renew_jitter_s")]
+    pub jitter_s: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkiRuntimePaths {
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    pub chain: PathBuf,
+    pub trust_bundle: PathBuf,
+    pub service_token: PathBuf,
+    pub root_pin: PathBuf,
+}
+
+impl Default for PkiRenewConfig {
+    fn default() -> Self {
+        Self {
+            bind: None,
+            urls: Vec::new(),
+            lead_days: default_pki_renew_lead_days(),
+            jitter_s: default_pki_renew_jitter_s(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -125,6 +253,10 @@ pub struct UpgradeConfigFile {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct PublicMapTilesConfig {
     pub url_template: String,
+    #[serde(default)]
+    pub fallback_url_templates: Vec<String>,
+    #[serde(default)]
+    pub label_url_template: Option<String>,
     pub attribution: String,
     #[serde(default)]
     pub min_zoom: u8,
@@ -137,6 +269,11 @@ pub struct PublicMapTilesConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ProxyProtocolConfigFile {
     pub trusted_l4_cidrs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct HttpProxyConfigFile {
+    pub trusted_cidrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -257,9 +394,12 @@ pub struct SourceMsmConfigFile {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub etcd_endpoints: Vec<String>,
+    #[serde(default)]
     pub cluster_id: String,
+    #[serde(default)]
     pub caster_id: String,
     pub runtime_epoch: String,
     pub relay_endpoint: String,
@@ -277,6 +417,12 @@ pub struct ClusterConfig {
     pub lease_ttl_s: i64,
     #[serde(default)]
     pub coordinator_endpoint: Option<String>,
+    /// Several coordinator replicas. The replica holding the etcd owner lease
+    /// serves admission; the others stay on standby and answer `UNAVAILABLE`,
+    /// so clients rotate to the lease holder. Mutually exclusive with
+    /// `coordinator_endpoint`.
+    #[serde(default)]
+    pub coordinator_endpoints: Vec<String>,
     #[serde(default)]
     pub coordinator_tls: Option<CoordinatorTlsConfig>,
     #[serde(default)]
@@ -335,6 +481,9 @@ pub enum ConfigError {
     IncompleteTls,
     InvalidLimits,
     InvalidCluster,
+    InvalidPki,
+    PkiIdentityMismatch,
+    InsecurePkiStatePath,
     InvalidSourceAdmission,
     InvalidUpgrade,
     InvalidPublicMap,
@@ -427,6 +576,38 @@ impl StandaloneConfig {
                 tls.private_key = resolve_relative(path, &tls.private_key);
             }
         }
+        if let Some(pki) = &mut config.pki {
+            if pki.identity_dir.is_relative() && !is_posix_absolute(&pki.identity_dir) {
+                pki.identity_dir = resolve_relative(path, &pki.identity_dir);
+            }
+            if pki.trust_bundle.is_relative() && !is_posix_absolute(&pki.trust_bundle) {
+                pki.trust_bundle = resolve_relative(path, &pki.trust_bundle);
+            }
+            if pki.root_pin_file.is_relative() && !is_posix_absolute(&pki.root_pin_file) {
+                pki.root_pin_file = resolve_relative(path, &pki.root_pin_file);
+            }
+            if pki.service_token_file.is_relative() && !is_posix_absolute(&pki.service_token_file) {
+                pki.service_token_file = resolve_relative(path, &pki.service_token_file);
+            }
+            if let Some(key_file) = &mut pki.issuer.key_file
+                && key_file.is_relative()
+                && !is_posix_absolute(key_file)
+            {
+                *key_file = resolve_relative(path, key_file);
+            }
+            if let Some(certificate_file) = &mut pki.issuer.certificate_file
+                && certificate_file.is_relative()
+                && !is_posix_absolute(certificate_file)
+            {
+                *certificate_file = resolve_relative(path, certificate_file);
+            }
+            if let Some(token_file) = &mut pki.bootstrap_token_file
+                && token_file.is_relative()
+                && !is_posix_absolute(token_file)
+            {
+                *token_file = resolve_relative(path, token_file);
+            }
+        }
         if let Some(private_key) = &config.tls_private_key {
             validate_private_key_permissions(private_key)?;
         }
@@ -437,6 +618,22 @@ impl StandaloneConfig {
             if let Some(tls) = &cluster.etcd_tls {
                 validate_private_key_permissions(&tls.private_key)?;
             }
+        }
+        if let Some(pki) = &config.pki
+            && let Some(key_file) = &pki.issuer.key_file
+            && key_file.exists()
+        {
+            validate_private_key_permissions(key_file)?;
+        }
+        if let (Some(cluster), Some(pki)) = (&mut config.cluster, &config.pki) {
+            if !cluster.cluster_id.is_empty() && cluster.cluster_id != pki.cluster_id {
+                return Err(ConfigError::PkiIdentityMismatch);
+            }
+            if !cluster.caster_id.is_empty() && cluster.caster_id != pki.caster_id {
+                return Err(ConfigError::PkiIdentityMismatch);
+            }
+            cluster.cluster_id.clone_from(&pki.cluster_id);
+            cluster.caster_id.clone_from(&pki.caster_id);
         }
         config.validate()?;
         Ok(config)
@@ -484,6 +681,21 @@ impl StandaloneConfig {
         })
     }
 
+    pub fn pki_runtime_paths(&self) -> Result<Option<PkiRuntimePaths>, ConfigError> {
+        let Some(pki) = &self.pki else {
+            return Ok(None);
+        };
+        let directory = CertificateMaterialManager::new(&pki.identity_dir)?.current_stable_dir()?;
+        Ok(Some(PkiRuntimePaths {
+            certificate: directory.join("node.crt"),
+            private_key: directory.join("node.key"),
+            chain: directory.join("node-chain.pem"),
+            trust_bundle: pki.trust_bundle.clone(),
+            service_token: pki.service_token_file.clone(),
+            root_pin: pki.root_pin_file.clone(),
+        }))
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.bind.trim().is_empty() {
             return Err(ConfigError::InvalidBind);
@@ -511,6 +723,10 @@ impl StandaloneConfig {
             .admin_bind
             .as_ref()
             .is_some_and(|bind| bind.trim().is_empty())
+            || self
+                .admin_plain_bind
+                .as_ref()
+                .is_some_and(|bind| bind.trim().is_empty())
         {
             return Err(ConfigError::InvalidBind);
         }
@@ -518,13 +734,30 @@ impl StandaloneConfig {
             .public_bind
             .as_ref()
             .is_some_and(|bind| bind.trim().is_empty())
+            || self
+                .public_plain_bind
+                .as_ref()
+                .is_some_and(|bind| bind.trim().is_empty())
+        {
+            return Err(ConfigError::InvalidBind);
+        }
+        if let (Some(tls), Some(plain)) = (&self.admin_bind, &self.admin_plain_bind)
+            && bind_conflicts(tls, plain)
+        {
+            return Err(ConfigError::InvalidBind);
+        }
+        if let (Some(tls), Some(plain)) = (&self.public_bind, &self.public_plain_bind)
+            && bind_conflicts(tls, plain)
         {
             return Err(ConfigError::InvalidBind);
         }
         if self.admin_bind.is_some()
             && match self.cluster.as_ref() {
-                Some(cluster) => cluster.coordinator_tls.is_none(),
-                None => self.tls_certificate.is_none() || self.tls_private_key.is_none(),
+                Some(cluster) => cluster.coordinator_tls.is_none() && self.pki.is_none(),
+                None => {
+                    (self.tls_certificate.is_none() || self.tls_private_key.is_none())
+                        && self.pki.is_none()
+                }
             }
         {
             return Err(ConfigError::IncompleteTls);
@@ -554,6 +787,9 @@ impl StandaloneConfig {
         if self.tls_bind.is_some()
             && (self.tls_certificate.is_none() || self.tls_private_key.is_none())
         {
+            return Err(ConfigError::IncompleteTls);
+        }
+        if self.tls_bind.is_some() && self.tls_expected_names.is_empty() {
             return Err(ConfigError::IncompleteTls);
         }
         if self.public_bind.is_some() && self.tls_certificate.is_none() {
@@ -611,10 +847,18 @@ impl StandaloneConfig {
                     .as_ref()
                     .is_some_and(|endpoint| endpoint.trim().is_empty())
                 || cluster
+                    .coordinator_endpoints
+                    .iter()
+                    .any(|endpoint| endpoint.trim().is_empty())
+                || (cluster.coordinator_endpoint.is_some()
+                    && !cluster.coordinator_endpoints.is_empty())
+                || cluster
                     .relay_bind
                     .as_ref()
                     .is_some_and(|bind| bind.trim().is_empty())
-                || (cluster.relay_bind.is_some() && cluster.coordinator_tls.is_none())
+                || (cluster.relay_bind.is_some()
+                    && cluster.coordinator_tls.is_none()
+                    && self.pki.is_none())
                 || cluster.relay_max_relays == 0
                 || cluster.relay_max_starting == 0
                 || cluster.relay_max_inbound == 0
@@ -727,6 +971,88 @@ impl StandaloneConfig {
         {
             return Err(ConfigError::InvalidProxyProtocol);
         }
+        if let Some(proxy) = &self.http_proxy
+            && ProxyProtocolConfig::new(&proxy.trusted_cidrs).is_err()
+        {
+            return Err(ConfigError::InvalidProxyProtocol);
+        }
+        self.validate_pki()?;
+        Ok(())
+    }
+
+    fn validate_pki(&self) -> Result<(), ConfigError> {
+        let Some(pki) = &self.pki else {
+            return Ok(());
+        };
+        if path_is_under_etc(&pki.identity_dir) || path_is_under_etc(&pki.trust_bundle) {
+            return Err(ConfigError::InsecurePkiStatePath);
+        }
+        if path_is_under_etc(&pki.service_token_file) {
+            return Err(ConfigError::InsecurePkiStatePath);
+        }
+        if pki.cluster_id.is_empty()
+            || pki.caster_id.is_empty()
+            || pki.hostnames.is_empty() && pki.ips.is_empty()
+            || pki.hostnames.iter().any(|host| host.trim().is_empty())
+            || pki
+                .ips
+                .iter()
+                .any(|ip| ip.parse::<std::net::IpAddr>().is_err())
+            || !(pki.identity_dir.is_absolute() || is_posix_absolute(&pki.identity_dir))
+            || !(pki.trust_bundle.is_absolute() || is_posix_absolute(&pki.trust_bundle))
+            || !(pki.service_token_file.is_absolute() || is_posix_absolute(&pki.service_token_file))
+            || pki.enrollment.pending_ttl_s == 0
+            || !(1..=89).contains(&pki.renew.lead_days)
+            || pki.renew.jitter_s > 86_400
+        {
+            return Err(ConfigError::InvalidPki);
+        }
+        if pki.role == PkiRole::Edge
+            && (pki.issuer.enabled
+                || pki.issuer.certificate_file.is_some()
+                || pki.issuer.key_file.is_some())
+        {
+            return Err(ConfigError::InvalidPki);
+        }
+        if pki.issuer.enabled
+            && (pki.issuer.generation == 0
+                || pki.issuer.certificate_file.is_none()
+                || pki.issuer.key_file.is_none())
+        {
+            return Err(ConfigError::InvalidPki);
+        }
+        if let Some(bind) = &pki.enrollment.bind
+            && bind.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidBind);
+        }
+        if pki
+            .renew
+            .bind
+            .as_ref()
+            .is_some_and(|bind| bind.trim().is_empty())
+        {
+            return Err(ConfigError::InvalidBind);
+        }
+        if pki
+            .renew
+            .urls
+            .iter()
+            .any(|url| !url.starts_with("https://"))
+        {
+            return Err(ConfigError::InvalidPki);
+        }
+        if pki
+            .enrollment
+            .urls
+            .iter()
+            .any(|url| !url.starts_with("https://"))
+        {
+            return Err(ConfigError::InvalidPki);
+        }
+        if pki.role == PkiRole::Edge && pki.enrollment.urls.is_empty() {
+            return Err(ConfigError::InvalidPki);
+        }
         Ok(())
     }
 }
@@ -742,6 +1068,13 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidLimits => formatter.write_str("configured limits must be positive"),
             Self::InvalidCluster => formatter.write_str("invalid cluster configuration"),
+            Self::InvalidPki => formatter.write_str("invalid PKI configuration"),
+            Self::PkiIdentityMismatch => {
+                formatter.write_str("PKI identity does not match cluster identity")
+            }
+            Self::InsecurePkiStatePath => {
+                formatter.write_str("mutable PKI state must not be stored under /etc")
+            }
             Self::InvalidSourceAdmission => {
                 formatter.write_str("invalid source admission configuration")
             }
@@ -860,6 +1193,64 @@ fn default_true() -> bool {
     true
 }
 
+fn default_pki_identity_dir() -> PathBuf {
+    PathBuf::from("/var/lib/rcaster/pki/node")
+}
+
+fn default_pki_trust_bundle() -> PathBuf {
+    PathBuf::from("/var/lib/rcaster/pki/trust/trust-bundle.pem")
+}
+
+fn default_pki_root_pin() -> PathBuf {
+    PathBuf::from("/etc/rcaster/pki/pin-root.txt")
+}
+
+fn default_pki_service_token() -> PathBuf {
+    PathBuf::from("/var/lib/rcaster/pki/service-token")
+}
+
+fn default_pki_generation() -> u32 {
+    1
+}
+
+fn default_pki_pending_ttl_s() -> u64 {
+    1800
+}
+
+fn default_pki_renew_lead_days() -> u32 {
+    30
+}
+
+fn default_pki_renew_jitter_s() -> u64 {
+    3600
+}
+
+fn path_is_under_etc(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    normalized == "/etc" || normalized.starts_with("/etc/")
+}
+
+fn is_posix_absolute(path: &Path) -> bool {
+    path.to_string_lossy().starts_with('/')
+}
+
+pub(crate) fn bind_conflicts(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    let (Ok(left), Ok(right)) = (
+        left.parse::<std::net::SocketAddr>(),
+        right.parse::<std::net::SocketAddr>(),
+    ) else {
+        return false;
+    };
+    left.port() == right.port()
+        && left.ip().is_ipv4() == right.ip().is_ipv4()
+        && (left.ip() == right.ip() || left.ip().is_unspecified() || right.ip().is_unspecified())
+}
+
 fn default_map_max_zoom() -> u8 {
     19
 }
@@ -885,19 +1276,30 @@ fn default_standalone_backup_retention() -> usize {
 }
 
 fn valid_public_map_tiles(tiles: &PublicMapTilesConfig) -> bool {
-    tiles.url_template.len() <= 2048
-        && tiles.url_template.starts_with("https://")
-        && !tiles
-            .url_template
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'\\'))
-        && ["{z}", "{x}", "{y}"]
+    valid_map_tile_url(&tiles.url_template)
+        && tiles
+            .fallback_url_templates
             .iter()
-            .all(|placeholder| tiles.url_template.contains(placeholder))
+            .all(|url| valid_map_tile_url(url))
+        && tiles
+            .label_url_template
+            .as_deref()
+            .is_none_or(valid_map_tile_url)
         && !tiles.attribution.trim().is_empty()
         && tiles.attribution.len() <= 512
         && tiles.min_zoom <= tiles.max_zoom
         && tiles.max_zoom <= 22
+}
+
+fn valid_map_tile_url(url: &str) -> bool {
+    url.len() <= 2048
+        && url.starts_with("https://")
+        && !url
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'\\'))
+        && ["{z}", "{x}", "{y}"]
+            .iter()
+            .all(|placeholder| url.contains(placeholder))
 }
 
 fn default_updater_drain_timeout_s() -> u64 {
@@ -1104,6 +1506,10 @@ mod tests {
     fn validates_public_tile_templates() {
         let valid = PublicMapTilesConfig {
             url_template: "https://tiles.example.test/{z}/{x}/{y}.png".to_owned(),
+            fallback_url_templates: vec![
+                "https://fallback.example.test/{z}/{x}/{y}.png".to_owned(),
+            ],
+            label_url_template: Some("https://labels.example.test/{z}/{x}/{y}.png".to_owned()),
             attribution: "Example".to_owned(),
             min_zoom: 1,
             max_zoom: 18,
@@ -1115,6 +1521,13 @@ mod tests {
         assert!(!valid_public_map_tiles(&invalid));
         invalid = valid.clone();
         invalid.url_template = "https://tiles.example.test/{z}/{x}.png".to_owned();
+        assert!(!valid_public_map_tiles(&invalid));
+        invalid = valid.clone();
+        invalid.label_url_template = Some("http://labels.example.test/{z}/{x}/{y}.png".to_owned());
+        assert!(!valid_public_map_tiles(&invalid));
+        invalid = valid.clone();
+        invalid.fallback_url_templates =
+            vec!["http://fallback.example.test/{z}/{x}/{y}.png".to_owned()];
         assert!(!valid_public_map_tiles(&invalid));
         invalid = valid;
         invalid.attribution.clear();

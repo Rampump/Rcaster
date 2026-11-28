@@ -33,7 +33,7 @@ fn account_store_persists_and_reloads_the_snapshot() {
     assert_eq!(
         loaded
             .mountpoint("C63")
-            .map(|mountpoint| mountpoint.owner_user_id.as_str()),
+            .map(|mountpoint| mountpoint.owner_user_id.as_deref().unwrap_or_default()),
         Some("owner-id")
     );
 }
@@ -347,7 +347,7 @@ fn snapshot(user_id: &str, username: &str, mountpoint: &str) -> AccountSnapshot 
             schema_version: 1,
             mod_revision: 1,
             mountpoint: mountpoint.to_owned(),
-            owner_user_id: user_id.to_owned(),
+            owner_user_id: Some(user_id.to_owned()),
             enabled: true,
             ntrip1_upload_password_hash: None,
             advertise: true,

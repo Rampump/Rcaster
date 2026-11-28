@@ -209,15 +209,18 @@ impl RelayManager {
                 .claim_source(mountpoint)
                 .map_err(|error| error.to_string())?,
         );
-        let mut client = RelayGrpcClient::connect_mtls(
-            format!("https://{}", route.relay_endpoint),
-            self.tls.clone(),
-        )
-        .await
-        .map_err(|error| {
-            source.close();
-            error.message().to_owned()
-        })?;
+        let endpoint = format!("https://{}", route.relay_endpoint);
+        let mut tls = self.tls.clone();
+        if tls.server_name.is_empty() || tls.server_name == "target-derived-by-caller" {
+            tls.server_name = endpoint_server_name(&endpoint)
+                .ok_or_else(|| "relay endpoint must contain a host".to_owned())?;
+        }
+        let mut client = RelayGrpcClient::connect_mtls(endpoint, tls)
+            .await
+            .map_err(|error| {
+                source.close();
+                error.message().to_owned()
+            })?;
         let cluster_id = match self.runtime.cluster_id().await {
             Some(cluster_id) => cluster_id,
             None => {
@@ -333,4 +336,20 @@ impl Drop for StartingRelayGuard {
             }
         });
     }
+}
+
+fn endpoint_server_name(endpoint: &str) -> Option<String> {
+    let authority = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()?;
+    if let Ok(address) = authority.parse::<std::net::SocketAddr>() {
+        return Some(address.ip().to_string());
+    }
+    authority
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_owned())
+        .or_else(|| Some(authority.to_owned()))
 }

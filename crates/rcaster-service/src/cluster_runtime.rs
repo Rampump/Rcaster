@@ -171,6 +171,7 @@ impl AdmissionContext {
         mountpoint: &str,
         connection_id: &str,
         max_sessions: usize,
+        client_ip: Option<&str>,
         ntrip_version: Option<String>,
         software: Option<String>,
         auth_version: u64,
@@ -189,6 +190,7 @@ impl AdmissionContext {
             &self.options.runtime_epoch,
             timestamp.clone(),
         );
+        session.client_ip = client_ip.map(str::to_owned);
         session.ntrip_version = ntrip_version;
         session.software = software;
         session = session.with_account_revisions(
@@ -274,8 +276,18 @@ impl ClusterSourcePermit {
 pub struct SharedClusterRuntime {
     inner: Arc<Mutex<Option<ClusterRuntime>>>,
     admission: Arc<RwLock<Option<AdmissionContext>>>,
+    /// 登录失败计数专用通道：独立 client + 独立锁。
+    ///
+    /// 公网匿名的登录爆破只能影响这条通道；如果沿用 `inner` 这把全局锁，
+    /// 每次错误密码都会在持锁状态下做多轮 etcd 往返，把新连接准入与 STR 更新全部堵住。
+    auth_failures: Arc<tokio::sync::Mutex<Option<AuthFailureStore>>>,
     auth_failure_fallback: Arc<AtomicU64>,
     admission_latency_micros: Arc<AtomicU64>,
+}
+
+struct AuthFailureStore {
+    client: Client,
+    cluster_id: String,
 }
 
 #[derive(Debug)]
@@ -604,18 +616,20 @@ impl ClusterRuntime {
         connection_id: &str,
         max_sessions: usize,
     ) -> Result<ClusterSourcePermit, AdmissionError> {
-        self.admit_source_with_metadata(
-            user_id,
-            mountpoint,
-            connection_id,
-            max_sessions,
-            None,
-            None,
-            0,
-            0,
-            0,
-        )
-        .await
+        self.admission_context()
+            .admit_source_with_metadata(
+                user_id,
+                mountpoint,
+                connection_id,
+                max_sessions,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+            )
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,6 +639,7 @@ impl ClusterRuntime {
         mountpoint: &str,
         connection_id: &str,
         max_sessions: usize,
+        client_ip: &str,
         ntrip_version: Option<String>,
         software: Option<String>,
         auth_version: u64,
@@ -637,6 +652,7 @@ impl ClusterRuntime {
                 mountpoint,
                 connection_id,
                 max_sessions,
+                Some(client_ip),
                 ntrip_version,
                 software,
                 auth_version,
@@ -1067,103 +1083,15 @@ impl ClusterRuntime {
         &mut self,
         key: &str,
     ) -> Result<Option<u64>, AdmissionError> {
-        let key = auth_failure_key(&self.options.cluster_id, key);
-        let Some(value) = self.client.get(key, None).await?.kvs().first().cloned() else {
-            return Ok(None);
-        };
-        let state: serde_json::Value = serde_json::from_slice(value.value())?;
-        let now = now_timestamp().parse::<u64>().unwrap_or_default();
-        Ok(state
-            .get("locked_until")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|locked_until| *locked_until > now)
-            .map(|locked_until| locked_until - now))
+        auth_failure_retry_after_with(&mut self.client, &self.options.cluster_id, key).await
     }
 
     pub async fn record_auth_failure(&mut self, key: &str) -> Result<Option<u64>, AdmissionError> {
-        let key = auth_failure_key(&self.options.cluster_id, key);
-        for _ in 0..8 {
-            let current = self
-                .client
-                .get(key.clone(), None)
-                .await?
-                .kvs()
-                .first()
-                .cloned();
-            let now = now_timestamp().parse::<u64>().unwrap_or_default();
-            let mut failures = 0_u64;
-            let mut window_started = now;
-            let mut locked_until = 0_u64;
-            if let Some(value) = &current
-                && let Ok(state) = serde_json::from_slice::<serde_json::Value>(value.value())
-            {
-                failures = state
-                    .get("failures")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default();
-                window_started = state
-                    .get("window_started")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(now);
-                locked_until = state
-                    .get("locked_until")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or_default();
-            }
-            if locked_until > now {
-                return Ok(Some(locked_until - now));
-            }
-            if now.saturating_sub(window_started) >= AUTH_FAILURE_WINDOW_S {
-                failures = 0;
-                window_started = now;
-            }
-            failures = failures.saturating_add(1);
-            if failures >= AUTH_MAX_FAILURES {
-                locked_until = now.saturating_add(AUTH_LOCKOUT_S);
-            }
-            let ttl = if locked_until > now {
-                locked_until - now
-            } else {
-                window_started
-                    .saturating_add(AUTH_FAILURE_WINDOW_S)
-                    .saturating_sub(now)
-                    .max(1)
-            };
-            let lease_id = self.client.lease_grant(ttl as i64, None).await?.id();
-            let value = serde_json::to_vec(&serde_json::json!({
-                "schema_version": 1,
-                "failures": failures,
-                "window_started": window_started,
-                "locked_until": locked_until,
-            }))?;
-            let compare = current.as_ref().map_or_else(
-                || Compare::create_revision(key.clone(), CompareOp::Equal, 0),
-                |value| Compare::mod_revision(key.clone(), CompareOp::Equal, value.mod_revision()),
-            );
-            let result = self
-                .client
-                .txn(Txn::new().when([compare]).and_then([TxnOp::put(
-                    key.clone(),
-                    value,
-                    Some(PutOptions::new().with_lease(lease_id)),
-                )]))
-                .await?;
-            if result.succeeded() {
-                return Ok((locked_until > now).then(|| locked_until - now));
-            }
-            let _ = self.client.lease_revoke(lease_id).await;
-        }
-        Err(AdmissionError::CoordinatorUnavailable)
+        record_auth_failure_with(&mut self.client, &self.options.cluster_id, key).await
     }
 
     pub async fn clear_auth_failures(&mut self, key: &str) -> Result<(), AdmissionError> {
-        self.client
-            .delete(
-                auth_failure_key(&self.options.cluster_id, key),
-                Some(DeleteOptions::new()),
-            )
-            .await?;
-        Ok(())
+        clear_auth_failures_with(&mut self.client, &self.options.cluster_id, key).await
     }
 
     pub async fn source_cooldowns(&mut self) -> Result<Vec<serde_json::Value>, AdmissionError> {
@@ -1337,9 +1265,14 @@ impl SharedClusterRuntime {
     }
 
     fn from_runtime(runtime: ClusterRuntime) -> Self {
+        let auth_failures = AuthFailureStore {
+            client: runtime.client.clone(),
+            cluster_id: runtime.options.cluster_id.clone(),
+        };
         Self {
             admission: Arc::new(RwLock::new(Some(runtime.admission_context()))),
             inner: Arc::new(Mutex::new(Some(runtime))),
+            auth_failures: Arc::new(tokio::sync::Mutex::new(Some(auth_failures))),
             auth_failure_fallback: Arc::new(AtomicU64::new(0)),
             admission_latency_micros: Arc::new(AtomicU64::new(0)),
         }
@@ -1424,6 +1357,7 @@ impl SharedClusterRuntime {
                 max_sessions,
                 None,
                 None,
+                None,
                 0,
                 0,
                 0,
@@ -1440,6 +1374,7 @@ impl SharedClusterRuntime {
         mountpoint: &str,
         connection_id: &str,
         max_sessions: usize,
+        client_ip: &str,
         ntrip_version: Option<String>,
         software: Option<String>,
         auth_version: u64,
@@ -1454,6 +1389,7 @@ impl SharedClusterRuntime {
                 mountpoint,
                 connection_id,
                 max_sessions,
+                Some(client_ip),
                 ntrip_version,
                 software,
                 auth_version,
@@ -1822,27 +1758,33 @@ impl SharedClusterRuntime {
     }
 
     pub async fn auth_failure_retry_after(&self, key: &str) -> Result<Option<u64>, AdmissionError> {
-        let mut inner = self.inner.lock().await;
-        let result = match inner.as_mut() {
-            Some(runtime) => runtime.auth_failure_retry_after(key).await,
+        let mut guard = self.auth_failures.lock().await;
+        let result = match guard.as_mut() {
+            Some(store) => {
+                auth_failure_retry_after_with(&mut store.client, &store.cluster_id, key).await
+            }
             None => Err(AdmissionError::CoordinatorUnavailable),
         };
         self.auth_failure_result(result)
     }
 
     pub async fn record_auth_failure(&self, key: &str) -> Result<Option<u64>, AdmissionError> {
-        let mut inner = self.inner.lock().await;
-        let result = match inner.as_mut() {
-            Some(runtime) => runtime.record_auth_failure(key).await,
+        let mut guard = self.auth_failures.lock().await;
+        let result = match guard.as_mut() {
+            Some(store) => {
+                record_auth_failure_with(&mut store.client, &store.cluster_id, key).await
+            }
             None => Err(AdmissionError::CoordinatorUnavailable),
         };
         self.auth_failure_result(result)
     }
 
     pub async fn clear_auth_failures(&self, key: &str) -> Result<(), AdmissionError> {
-        let mut inner = self.inner.lock().await;
-        let result = match inner.as_mut() {
-            Some(runtime) => runtime.clear_auth_failures(key).await,
+        let mut guard = self.auth_failures.lock().await;
+        let result = match guard.as_mut() {
+            Some(store) => {
+                clear_auth_failures_with(&mut store.client, &store.cluster_id, key).await
+            }
             None => Err(AdmissionError::CoordinatorUnavailable),
         };
         self.auth_failure_result(result)
@@ -1967,6 +1909,7 @@ impl SharedClusterRuntime {
             .write()
             .map_err(|_| AdmissionError::CoordinatorUnavailable)?
             .take();
+        self.auth_failures.lock().await.take();
         let runtime = self.inner.lock().await.take();
         match runtime {
             Some(runtime) => runtime.shutdown().await,
@@ -2059,6 +2002,113 @@ fn auth_failure_key(cluster_id: &str, key: &str) -> String {
     format!("/rcaster/{cluster_id}/runtime/auth-failures/{fingerprint}")
 }
 
+/// 以下三个函数只依赖一个 etcd client 与 cluster_id，不依赖全局 runtime 状态，
+/// 这样登录失败计数可以走独立通道，不会和准入共用同一把锁。
+pub(crate) async fn auth_failure_retry_after_with(
+    client: &mut Client,
+    cluster_id: &str,
+    key: &str,
+) -> Result<Option<u64>, AdmissionError> {
+    let key = auth_failure_key(cluster_id, key);
+    let Some(value) = client.get(key, None).await?.kvs().first().cloned() else {
+        return Ok(None);
+    };
+    let state: serde_json::Value = serde_json::from_slice(value.value())?;
+    let now = now_timestamp().parse::<u64>().unwrap_or_default();
+    Ok(state
+        .get("locked_until")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|locked_until| *locked_until > now)
+        .map(|locked_until| locked_until - now))
+}
+
+pub(crate) async fn record_auth_failure_with(
+    client: &mut Client,
+    cluster_id: &str,
+    key: &str,
+) -> Result<Option<u64>, AdmissionError> {
+    let key = auth_failure_key(cluster_id, key);
+    for _ in 0..8 {
+        let current = client.get(key.clone(), None).await?.kvs().first().cloned();
+        let now = now_timestamp().parse::<u64>().unwrap_or_default();
+        let mut failures = 0_u64;
+        let mut window_started = now;
+        let mut locked_until = 0_u64;
+        if let Some(value) = &current
+            && let Ok(state) = serde_json::from_slice::<serde_json::Value>(value.value())
+        {
+            failures = state
+                .get("failures")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            window_started = state
+                .get("window_started")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(now);
+            locked_until = state
+                .get("locked_until")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+        }
+        if locked_until > now {
+            return Ok(Some(locked_until - now));
+        }
+        if now.saturating_sub(window_started) >= AUTH_FAILURE_WINDOW_S {
+            failures = 0;
+            window_started = now;
+        }
+        failures = failures.saturating_add(1);
+        if failures >= AUTH_MAX_FAILURES {
+            locked_until = now.saturating_add(AUTH_LOCKOUT_S);
+        }
+        let ttl = if locked_until > now {
+            locked_until - now
+        } else {
+            window_started
+                .saturating_add(AUTH_FAILURE_WINDOW_S)
+                .saturating_sub(now)
+                .max(1)
+        };
+        let lease_id = client.lease_grant(ttl as i64, None).await?.id();
+        let value = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "failures": failures,
+            "window_started": window_started,
+            "locked_until": locked_until,
+        }))?;
+        let compare = current.as_ref().map_or_else(
+            || Compare::create_revision(key.clone(), CompareOp::Equal, 0),
+            |value| Compare::mod_revision(key.clone(), CompareOp::Equal, value.mod_revision()),
+        );
+        let result = client
+            .txn(Txn::new().when([compare]).and_then([TxnOp::put(
+                key.clone(),
+                value,
+                Some(PutOptions::new().with_lease(lease_id)),
+            )]))
+            .await?;
+        if result.succeeded() {
+            return Ok((locked_until > now).then(|| locked_until - now));
+        }
+        let _ = client.lease_revoke(lease_id).await;
+    }
+    Err(AdmissionError::CoordinatorUnavailable)
+}
+
+pub(crate) async fn clear_auth_failures_with(
+    client: &mut Client,
+    cluster_id: &str,
+    key: &str,
+) -> Result<(), AdmissionError> {
+    client
+        .delete(
+            auth_failure_key(cluster_id, key),
+            Some(DeleteOptions::new()),
+        )
+        .await?;
+    Ok(())
+}
+
 async fn publish_version_status(
     client: &mut Client,
     options: &ClusterRuntimeOptions,
@@ -2124,6 +2174,11 @@ async fn keep_lease_alive(
 ) {
     let interval = std::time::Duration::from_secs((options.lease_ttl_s / 3).max(1) as u64);
     let request_timeout = std::time::Duration::from_secs((options.lease_ttl_s / 6).max(1) as u64);
+    // 续约失败并不等于租约已丢失。先在 TTL 窗口内对**同一个** lease 重试，
+    // 只有确认续不上才降级（否则一次 1～2 秒的 etcd 抖动就会踢掉全部在线会话）。
+    let lease_grace = std::time::Duration::from_secs(options.lease_ttl_s.max(1) as u64);
+    let retry_delay = request_timeout.min(std::time::Duration::from_millis(500));
+    let mut failing_since: Option<std::time::Instant> = None;
     loop {
         let current_lease = lease_id.load(Ordering::Acquire);
         let mut check_client = client.clone();
@@ -2139,6 +2194,7 @@ async fn keep_lease_alive(
             result = timeout(request_timeout, check) => result.ok().flatten(),
         };
         if let Some(ttl) = healthy_lease {
+            failing_since = None;
             lease_expires_unix_ms.store(
                 unix_timestamp_ms() + ttl.saturating_mul(1_000),
                 Ordering::Release,
@@ -2151,8 +2207,26 @@ async fn keep_lease_alive(
             continue;
         }
 
+        let now = std::time::Instant::now();
+        let first_failure = *failing_since.get_or_insert(now);
+        if now.duration_since(first_failure) < lease_grace {
+            eprintln!(
+                "rcaster: lease {current_lease} keepalive failed, retrying within TTL before declaring loss"
+            );
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = sleep(retry_delay) => {}
+            }
+            continue;
+        }
+        failing_since = None;
+
         lease_expires_unix_ms.store(unix_timestamp_ms(), Ordering::Release);
         set_lease_health(&healthy, &lease_health, false);
+        eprintln!(
+            "rcaster: lease {current_lease} lost after {}s; local sessions will be released before re-admission",
+            lease_grace.as_secs()
+        );
         let mut grant_client = client.clone();
         let replacement = tokio::select! {
             _ = &mut stop => return,

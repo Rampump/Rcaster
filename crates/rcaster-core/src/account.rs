@@ -35,7 +35,8 @@ pub struct Mountpoint {
     pub schema_version: u8,
     pub mod_revision: u64,
     pub mountpoint: String,
-    pub owner_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_user_id: Option<String>,
     pub enabled: bool,
     pub ntrip1_upload_password_hash: Option<String>,
     pub advertise: bool,
@@ -129,7 +130,9 @@ impl AccountSnapshot {
             if !seen.insert(mountpoint.mountpoint.clone()) {
                 return Err(AccountError::DuplicateMountpoint);
             }
-            if !users_by_id.contains_key(&mountpoint.owner_user_id) {
+            if let Some(owner_user_id) = &mountpoint.owner_user_id
+                && !users_by_id.contains_key(owner_user_id)
+            {
                 return Err(AccountError::MissingOwner);
             }
             mounts_by_name.insert(mountpoint.mountpoint.clone(), mountpoint);
@@ -206,6 +209,21 @@ fn valid_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+pub fn valid_new_username(value: &str) -> bool {
+    (3..=32).contains(&value.len())
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+pub fn valid_new_mountpoint(value: &str) -> bool {
+    (3..=64).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && !value.eq_ignore_ascii_case("sourcetable")
 }
 
 fn validate_source_expectation(

@@ -15,10 +15,13 @@ use crate::{
     account_directory::{AccountDirectory, AccountDirectoryError},
     auth::AuthConcurrencyLimiter,
     cluster_runtime::SharedClusterRuntime,
+    web_security::RequestScheme,
 };
 
 pub const ADMIN_SESSION_TTL_S: i64 = 3600;
-pub const ADMIN_SESSION_COOKIE: &str = "rcaster_admin_session";
+pub const ADMIN_SESSION_COOKIE_HTTP: &str = "rcaster_admin_session";
+pub const ADMIN_SESSION_COOKIE_TLS: &str = "rcaster_admin_session_tls";
+pub const ADMIN_SESSION_COOKIE: &str = ADMIN_SESSION_COOKIE_TLS;
 const TOKEN_PREFIX: &str = "rcaster_";
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_ATTEMPTS_PER_WINDOW: u8 = 10;
@@ -27,6 +30,13 @@ const LOGIN_LOCKOUT: Duration = Duration::from_secs(300);
 const TOKEN_LAST_USED_UPDATE_S: u64 = 3600;
 const TOKEN_LAST_USED_TTL_S: i64 = 31 * 86_400;
 const MAX_LOGIN_LIMITER_ENTRIES: usize = 4096;
+
+pub fn admin_session_cookie(scheme: RequestScheme) -> &'static str {
+    match scheme {
+        RequestScheme::Http => ADMIN_SESSION_COOKIE_HTTP,
+        RequestScheme::Https => ADMIN_SESSION_COOKIE_TLS,
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct LoginLimiter {
@@ -378,6 +388,8 @@ pub async fn create_api_token(
                     | "operations:write"
                     | "upgrade:write"
                     | "cluster:admin"
+                    | "cluster:pki"
+                    | "cluster:pki_rotate"
             )
         })
         || scopes
@@ -541,6 +553,8 @@ fn default_admin_scopes() -> Vec<String> {
         "operations:write".to_owned(),
         "upgrade:write".to_owned(),
         "cluster:admin".to_owned(),
+        "cluster:pki".to_owned(),
+        "cluster:pki_rotate".to_owned(),
     ]
 }
 

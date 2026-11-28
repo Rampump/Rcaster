@@ -65,6 +65,7 @@ impl SourceAuthorizer for AccountAuthorizer {
             }
             let accounts = directory.snapshot();
             let _permit = auth_limiter.try_acquire()?;
+            let ntrip1 = matches!(&credentials, OwnedSourceCredentials::Ntrip1(_));
             let rehash_target = source_rehash_target(&accounts, &mountpoint, &credentials);
             let mountpoint_for_auth = mountpoint.clone();
             let mut result = tokio::task::spawn_blocking(move || {
@@ -75,7 +76,7 @@ impl SourceAuthorizer for AccountAuthorizer {
             if let Some(target) = rehash_target {
                 rehash_target_if_needed(&directory, target).await;
             }
-            refresh_authorized_user(&directory, &mountpoint, &mut result, true)?;
+            refresh_authorized_user(&directory, &mountpoint, &mut result, !ntrip1)?;
             Ok(result)
         }
     }
@@ -111,11 +112,38 @@ impl ClientAuthorizer for AccountAuthorizer {
             Ok(result)
         }
     }
+
+    fn authorize_virtual_client<'a>(
+        &'a self,
+        credentials: Option<ClientCredentials<'a>>,
+    ) -> impl std::future::Future<Output = Result<AuthorizedUser, AuthError>> + Send + 'a {
+        let directory = self.directory.clone();
+        let auth_limiter = self.auth_limiter.clone();
+        let credentials = credentials.map(OwnedClientCredentials::from);
+        async move {
+            if !directory.is_healthy() {
+                return Err(AuthError::Unavailable);
+            }
+            let accounts = directory.snapshot();
+            let _permit = auth_limiter.try_acquire()?;
+            let rehash_target = client_rehash_target(&accounts, &credentials);
+            let mut result = tokio::task::spawn_blocking(move || {
+                authorize_virtual_client(&accounts, credentials.as_ref())
+            })
+            .await
+            .map_err(|_| AuthError::Unavailable)??;
+            if let Some(target) = rehash_target {
+                rehash_target_if_needed(&directory, target).await;
+            }
+            refresh_authorized_virtual_user(&directory, &mut result)?;
+            Ok(result)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AccountAuthorizer;
+    use super::{AccountAuthorizer, validate_new_password, validate_upload_password};
     use crate::{account_directory::AccountDirectory, auth::AuthError};
     use rcaster_core::account::AccountSnapshot;
 
@@ -137,6 +165,18 @@ mod tests {
             .try_acquire()
             .expect("released auth");
     }
+
+    #[test]
+    fn accepts_four_digit_numeric_account_and_upload_passwords() {
+        assert_eq!(validate_new_password("fourdigit", "1234"), Ok(()));
+        assert_eq!(validate_upload_password("1234"), Ok(()));
+    }
+
+    #[test]
+    fn rejects_three_digit_numeric_passwords() {
+        assert!(validate_new_password("threedigit", "123").is_err());
+        assert!(validate_upload_password("123").is_err());
+    }
 }
 
 pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Error> {
@@ -144,6 +184,48 @@ pub fn hash_password(password: &str) -> Result<String, argon2::password_hash::Er
     Ok(Argon2::default()
         .hash_password(password.as_bytes(), &salt)?
         .to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordValidationError {
+    Length,
+    Characters,
+    Weak,
+}
+
+pub fn validate_new_password(
+    username: &str,
+    password: &str,
+) -> Result<(), PasswordValidationError> {
+    if !(4..=64).contains(&password.len()) {
+        return Err(PasswordValidationError::Length);
+    }
+    if password
+        .bytes()
+        .any(|byte| !byte.is_ascii_graphic() || byte == b':')
+    {
+        return Err(PasswordValidationError::Characters);
+    }
+    if password.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(());
+    }
+    if zxcvbn::zxcvbn(password, &[username]).score() < zxcvbn::Score::Three {
+        return Err(PasswordValidationError::Weak);
+    }
+    Ok(())
+}
+
+pub fn validate_upload_password(password: &str) -> Result<(), PasswordValidationError> {
+    if !(4..=64).contains(&password.len()) {
+        return Err(PasswordValidationError::Length);
+    }
+    if password
+        .bytes()
+        .any(|byte| !byte.is_ascii_graphic() || byte == b':')
+    {
+        return Err(PasswordValidationError::Characters);
+    }
+    Ok(())
 }
 
 pub fn validate_password_hash(hash: &str) -> Result<(), argon2::password_hash::Error> {
@@ -262,16 +344,24 @@ fn authorize(
             if !verify_password(hash, password) {
                 return Err(AuthError::Unauthorized);
             }
-            accounts
-                .user_by_id(&mountpoint.owner_user_id)
-                .ok_or(AuthError::Unauthorized)?
+            return Ok(AuthorizedUser {
+                user_id: format!("ntrip1:{mountpoint_name}"),
+                username: "NTRIP1".to_owned(),
+                auth_version: 0,
+                user_mod_revision: 0,
+                mountpoint_mod_revision: mountpoint.mod_revision,
+                source_expectation: mountpoint.source_expectation.clone(),
+            });
         }
         OwnedSourceCredentials::Ntrip2 { username, password } => {
             let user = accounts
                 .user_by_username(username)
                 .filter(|user| user.enabled && user.ntrip_enabled)
                 .ok_or(AuthError::Unauthorized)?;
-            if user.user_id != mountpoint.owner_user_id
+            if mountpoint
+                .owner_user_id
+                .as_deref()
+                .is_none_or(|owner| user.user_id != owner)
                 || !verify_password(&user.password_hash, password)
             {
                 return Err(AuthError::Unauthorized);
@@ -321,6 +411,46 @@ fn authorize_client(
     })
 }
 
+fn authorize_virtual_client(
+    accounts: &AccountSnapshot,
+    credentials: Option<&OwnedClientCredentials>,
+) -> Result<AuthorizedUser, AuthError> {
+    let Some(OwnedClientCredentials::Basic { username, password }) = credentials else {
+        return Err(AuthError::Unauthorized);
+    };
+    let user = accounts
+        .user_by_username(username)
+        .filter(|user| user.enabled && user.ntrip_enabled)
+        .ok_or(AuthError::Unauthorized)?;
+    if !verify_password(&user.password_hash, password) {
+        return Err(AuthError::Unauthorized);
+    }
+    Ok(AuthorizedUser {
+        user_id: user.user_id.clone(),
+        username: user.username.clone(),
+        auth_version: user.auth_version,
+        user_mod_revision: user.mod_revision,
+        mountpoint_mod_revision: 0,
+        source_expectation: None,
+    })
+}
+
+fn refresh_authorized_virtual_user(
+    directory: &AccountDirectory,
+    authorized: &mut AuthorizedUser,
+) -> Result<(), AuthError> {
+    let accounts = directory.snapshot();
+    let user = accounts
+        .user_by_id(&authorized.user_id)
+        .filter(|user| user.enabled && user.ntrip_enabled)
+        .ok_or(AuthError::Unauthorized)?;
+    authorized.auth_version = user.auth_version;
+    authorized.user_mod_revision = user.mod_revision;
+    authorized.mountpoint_mod_revision = 0;
+    authorized.source_expectation = None;
+    Ok(())
+}
+
 fn refresh_authorized_user(
     directory: &AccountDirectory,
     mountpoint: &str,
@@ -332,7 +462,14 @@ fn refresh_authorized_user(
         .mountpoint(mountpoint)
         .filter(|mountpoint| mountpoint.enabled)
         .ok_or(AuthError::Unauthorized)?;
-    if require_owner && mount.owner_user_id != authorized.user_id {
+    if authorized.user_id.starts_with("ntrip1:") {
+        authorized.auth_version = 0;
+        authorized.user_mod_revision = 0;
+        authorized.mountpoint_mod_revision = mount.mod_revision;
+        authorized.source_expectation = mount.source_expectation.clone();
+        return Ok(());
+    }
+    if require_owner && mount.owner_user_id.as_deref() != Some(authorized.user_id.as_str()) {
         return Err(AuthError::Unauthorized);
     }
     let user = accounts

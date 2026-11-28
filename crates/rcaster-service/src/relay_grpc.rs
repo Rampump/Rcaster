@@ -70,13 +70,17 @@ impl RelayGrpcClient {
             .ca_certificate(Certificate::from_pem(tls.ca_certificate_pem))
             .identity(Identity::from_pem(tls.certificate_pem, tls.private_key_pem))
             .domain_name(tls.server_name);
-        let channel = Channel::from_shared(endpoint.into())
+        let endpoint = Channel::from_shared(endpoint.into())
             .map_err(|_| Status::invalid_argument("invalid relay endpoint"))?
             .tls_config(tls_config)
-            .map_err(|_| Status::invalid_argument("invalid relay TLS configuration"))?
-            .connect()
+            .map_err(|_| Status::invalid_argument("invalid relay TLS configuration"))?;
+        let connect = endpoint.connect();
+        let channel = tokio::time::timeout(Duration::from_secs(5), connect)
             .await
-            .map_err(|_| Status::unavailable("relay endpoint unavailable"))?;
+            .map_err(|_| Status::deadline_exceeded("relay endpoint connect timed out"))?
+            .map_err(|error| {
+                Status::unavailable(format!("relay endpoint unavailable: {error:?}"))
+            })?;
         Ok(Self {
             inner: RelayServiceClient::with_interceptor(
                 channel,

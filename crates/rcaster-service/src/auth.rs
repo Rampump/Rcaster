@@ -47,6 +47,13 @@ pub trait ClientAuthorizer: Send + Sync {
         mountpoint: &'a str,
         credentials: Option<ClientCredentials<'a>>,
     ) -> impl std::future::Future<Output = Result<AuthorizedUser, AuthError>> + Send + 'a;
+
+    fn authorize_virtual_client<'a>(
+        &'a self,
+        _credentials: Option<ClientCredentials<'a>>,
+    ) -> impl std::future::Future<Output = Result<AuthorizedUser, AuthError>> + Send + 'a {
+        async { Err(AuthError::Unauthorized) }
+    }
 }
 use std::sync::Arc;
 

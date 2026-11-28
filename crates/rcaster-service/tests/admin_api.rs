@@ -58,6 +58,7 @@ async fn admin_routes_require_mtls_and_service_token() {
     let state = AdminState {
         cluster_id: "cluster".to_owned(),
         caster_id: "caster".to_owned(),
+        node_role: None,
         token: "secret".to_owned(),
         ready: Arc::new(HealthState::default()),
         hub,
@@ -70,6 +71,7 @@ async fn admin_routes_require_mtls_and_service_token() {
         relay_tls: None,
         upgrades: None,
         proxy_protocol: None,
+        trusted_http_proxy: None,
         maintenance_state: None,
         listener_tls: None,
         config_revision_retention: 200,
@@ -78,6 +80,7 @@ async fn admin_routes_require_mtls_and_service_token() {
         websockets: Default::default(),
         connections: Arc::new(ConnectionController::default()),
         auth_limiter: Default::default(),
+        pki_admin: None,
     };
     let server = tokio::spawn(serve_admin_mtls(
         listener,
@@ -93,15 +96,41 @@ async fn admin_routes_require_mtls_and_service_token() {
     assert!(page.contains("Content-Security-Policy"));
     assert!(page.contains("<h3>Users</h3>"));
     assert!(page.contains("<h3>Sessions</h3>"));
+    assert!(page.contains("class=\"admin-layout\""));
+    assert!(page.contains("id=\"admin-shell\""));
+    assert!(page.contains("id=\"admin-language\""));
+    assert!(page.contains("data-admin-i18n=\"login.title\""));
+    assert!(page.contains("class=\"login-shell\""));
+    assert!(page.contains(".admin-sidebar{position:fixed"));
+    assert!(page.contains("aria-label=\"Admin pages\""));
+    assert!(page.contains("href=\"#/overview\""));
+    assert!(page.contains("data-page=\"near\""));
     assert!(page.contains("id=\"user-ntrip-enabled\""));
     assert!(page.contains("id=\"user-web-enabled\""));
+    assert!(page.contains("id=\"user-id\" type=\"hidden\""));
+    assert!(page.contains("id=\"user-search\""));
+    assert!(page.contains("id=\"user-page-prev\""));
+    assert!(page.contains("id=\"mount-search\""));
+    assert!(page.contains("id=\"mount-page-next\""));
+    assert!(page.contains("<th>Username</th><th>Status</th>"));
+    assert!(page.contains(
+        "<th>Mountpoint</th><th>Owner</th><th>Auth</th><th>Enabled</th><th>Region</th><th>Radius</th><th>Caster</th><th>Status</th>"
+    ));
+    assert!(page.contains("placeholder=\"owner username (blank: admin)\""));
+    assert!(page.contains("details class=\"advanced-settings\""));
+    assert!(page.contains("input[aria-invalid=\"true\"]"));
     assert!(page.contains("id=\"mount-latitude\""));
     assert!(page.contains("id=\"mount-source-expectation\""));
     assert!(page.contains("id=\"api-tokens-section\""));
     assert!(page.contains("class=\"write-control\""));
     assert!(page.contains("Read-only service session"));
-    assert!(page.contains("Source cooldowns"));
-    assert!(page.contains("Source events"));
+    assert!(!page.contains("id=\"cooldowns\""));
+    assert!(page.contains("Online base station events"));
+    assert!(page.contains("class=\"sat-monitor-empty\""));
+    assert!(page.contains(".signal-bars{"));
+    assert!(page.contains(
+        "<th>Owner</th><th>Source IP</th><th>Software / model</th><th>NTRIP</th><th>Connected</th>"
+    ));
     assert!(page.contains("id=\"config-json\""));
     assert!(page.contains("NEAR clients"));
     assert!(page.contains("data-freshness"));
@@ -122,7 +151,6 @@ async fn admin_routes_require_mtls_and_service_token() {
         "addBlacklist()",
         "deleteBlacklist",
         "If-Match",
-        "showSourceHealth",
         "saveUser",
         "saveMount",
         "createApiToken",
@@ -131,12 +159,17 @@ async fn admin_routes_require_mtls_and_service_token() {
         "disconnectSource",
         "disconnectSession",
         "monitorSource",
-        "clearCooldown",
+        "renderSignalMonitor",
+        "msm_observations",
+        "cn0_db_hz",
+        "formatOnlineDuration",
+        "applyUserSearch",
+        "applyMountSearch",
+        "loadUsersPage",
+        "source.owner_username",
+        "session.client_ip",
         "loadSources",
-        "showSourceHistory",
-        "drawHistory",
         "saveConfig",
-        "loadOperationalViews",
         "Config history unavailable",
         "loadOperation",
         "previewBatchDisable",
@@ -145,11 +178,24 @@ async fn admin_routes_require_mtls_and_service_token() {
         "loggingOut",
         "Data stale.",
         "validateUserForm",
+        "validUsername",
+        "renderOwnerOptions",
+        "applyAdminTranslations",
+        "setAdminLocale",
         "validateMountForm",
         "previewConfig",
         "previewUpgrade",
         "loadUpgrade",
         "admin/v1/auth/login",
+        "near-mountpoint",
+        "saveNearMountpoint()",
+        "renderRoute",
+        "pageLoaders",
+        "hashchange",
+        "loadPage",
+        "admin-shell",
+        "admin-embedded",
+        "new URLSearchParams(location.search)",
         "setInterval",
     ] {
         assert!(script.contains(expected), "admin script missing {expected}");
@@ -164,6 +210,8 @@ async fn admin_routes_require_mtls_and_service_token() {
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(response.contains("\"cluster_id\":\"cluster\""));
     let cluster_status = response_body(&response);
+    assert_eq!(cluster_status["mode"], "standalone");
+    assert!(cluster_status["node_role"].is_null());
     assert_eq!(cluster_status["local_active_sources"], 1);
     assert_eq!(cluster_status["cluster_active_sources"], 1);
     assert!(cluster_status.get("active_sources").is_none());
@@ -199,6 +247,17 @@ async fn admin_routes_require_mtls_and_service_token() {
     );
     let near = request(address, &pki, "/admin/v1/near", "Bearer secret").await;
     assert!(near.contains("\"mountpoint\":\"AUTO_NEAR\""));
+    let standalone_near_name =
+        request(address, &pki, "/admin/v1/near/mountpoint", "Bearer secret").await;
+    assert!(
+        standalone_near_name.starts_with("HTTP/1.1 200 OK"),
+        "{standalone_near_name}"
+    );
+    assert_eq!(
+        response_body(&standalone_near_name)["mountpoint"],
+        "AUTO_NEAR"
+    );
+    assert!(response_body(&standalone_near_name)["generation"].is_null());
     let detail = request(address, &pki, "/admin/v1/sources/C63", "Bearer secret").await;
     assert!(detail.contains("\"mountpoint\":\"C63\""));
     let filtered = request(
@@ -220,6 +279,24 @@ async fn admin_routes_require_mtls_and_service_token() {
         Some(1)
     );
     assert!(filtered_body.get("next_cursor").is_some());
+    let named = request(
+        address,
+        &pki,
+        "/admin/v1/sources?mountpoint=c6",
+        "Bearer secret",
+    )
+    .await;
+    assert!(named.contains("\"mountpoint\":\"C63\""));
+    assert!(
+        request(
+            address,
+            &pki,
+            "/admin/v1/sources?mountpoint=missing",
+            "Bearer secret",
+        )
+        .await
+        .contains("\"sources\":[]")
+    );
     assert!(
         request(
             address,
@@ -256,11 +333,35 @@ async fn admin_routes_require_mtls_and_service_token() {
             .await
             .contains("\"users\":[]")
     );
+    let paged_users = response_body(
+        &request(
+            address,
+            &pki,
+            "/admin/v1/users?search=missing&page=1&limit=1",
+            "Bearer secret",
+        )
+        .await,
+    );
+    assert_eq!(paged_users["page"], 1);
+    assert_eq!(paged_users["total"], 0);
+    assert_eq!(paged_users["total_pages"], 1);
     assert!(
         request(address, &pki, "/admin/v1/mountpoints", "Bearer secret")
             .await
             .contains("\"mountpoints\":[]")
     );
+    let paged_mountpoints = response_body(
+        &request(
+            address,
+            &pki,
+            "/admin/v1/mountpoints?search=missing&page=1&limit=1",
+            "Bearer secret",
+        )
+        .await,
+    );
+    assert_eq!(paged_mountpoints["page"], 1);
+    assert_eq!(paged_mountpoints["total"], 0);
+    assert_eq!(paged_mountpoints["total_pages"], 1);
     assert!(
         request(address, &pki, "/admin/v1/blacklist", "Bearer secret")
             .await
@@ -324,6 +425,7 @@ async fn standalone_admin_login_lists_local_sources() {
         AdminState {
             cluster_id: "standalone".to_owned(),
             caster_id: "standalone".to_owned(),
+            node_role: None,
             token: "service-secret".to_owned(),
             ready: Arc::new(HealthState::default()),
             hub,
@@ -334,6 +436,7 @@ async fn standalone_admin_login_lists_local_sources() {
             relay_tls: None,
             upgrades: None,
             proxy_protocol: None,
+            trusted_http_proxy: None,
             maintenance_state: None,
             listener_tls: None,
             config_revision_retention: 200,
@@ -342,6 +445,7 @@ async fn standalone_admin_login_lists_local_sources() {
             websockets: Default::default(),
             connections: Arc::new(ConnectionController::default()),
             auth_limiter: Default::default(),
+            pki_admin: None,
         },
         async move {
             let _ = shutdown_rx.await;
@@ -452,6 +556,7 @@ async fn standalone_admin_api_token_authenticates_lists_and_revokes() {
         AdminState {
             cluster_id: "standalone".to_owned(),
             caster_id: "standalone".to_owned(),
+            node_role: None,
             token: "service-secret".to_owned(),
             ready: Arc::new(HealthState::default()),
             hub,
@@ -462,6 +567,7 @@ async fn standalone_admin_api_token_authenticates_lists_and_revokes() {
             relay_tls: None,
             upgrades: None,
             proxy_protocol: None,
+            trusted_http_proxy: None,
             maintenance_state: None,
             listener_tls: None,
             config_revision_retention: 200,
@@ -470,6 +576,7 @@ async fn standalone_admin_api_token_authenticates_lists_and_revokes() {
             websockets: Default::default(),
             connections: Arc::new(ConnectionController::default()),
             auth_limiter: Default::default(),
+            pki_admin: None,
         },
         async move {
             let _ = shutdown_rx.await;
@@ -610,7 +717,7 @@ async fn standalone_admin_api_token_authenticates_lists_and_revokes() {
         "/admin/v1/users/standalone-token-admin",
         "",
         &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nIf-Match: \"1\"\r\n"),
-        r#"{"password":"replacement-secret"}"#,
+        r#"{"password":"R8!vQ2#pL9@xT4"}"#,
     )
     .await;
     assert!(
@@ -731,6 +838,352 @@ async fn request_fragmented_get(
         }
     }
     String::from_utf8(response).expect("UTF-8 admin response")
+}
+
+#[tokio::test]
+async fn admin_create_user_generates_an_internal_id_without_exposing_it() {
+    let pki = TestPki::generate();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("admin listener");
+    let address = listener.local_addr().expect("admin address");
+    let admin = User {
+        schema_version: 1,
+        mod_revision: 1,
+        user_id: "adminid".to_owned(),
+        username: "adminuser".to_owned(),
+        password_hash: rcaster_service::account_auth::hash_password("AdminSeed!42x")
+            .expect("admin password hash"),
+        auth_version: 1,
+        enabled: true,
+        ntrip_enabled: false,
+        web_enabled: true,
+        role: UserRole::Admin,
+        created_at: "2026-11-28T00:00:00Z".to_owned(),
+        updated_at: "2026-11-28T00:00:00Z".to_owned(),
+    };
+    let snapshot =
+        AccountSnapshot::new([admin], std::iter::empty::<Mountpoint>()).expect("account snapshot");
+    let account_path = std::env::temp_dir().join(format!("{}.redb", unique("admin-create-user")));
+    let store = rcaster_service::account_store::AccountStore::open(&account_path)
+        .expect("open account store");
+    store.replace(&snapshot).expect("seed account store");
+    let accounts =
+        rcaster_service::account_directory::AccountDirectory::with_store(snapshot, store)
+            .expect("account directory");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(serve_admin_mtls(
+        listener,
+        pki.server_tls(),
+        AdminState {
+            cluster_id: "standalone".to_owned(),
+            caster_id: "standalone".to_owned(),
+            node_role: None,
+            token: "service-secret".to_owned(),
+            ready: Arc::new(HealthState::default()),
+            hub: Arc::new(MountpointHub::new(8).expect("hub")),
+            runtime: None,
+            relays: None,
+            near_mountpoint: None,
+            accounts: accounts.clone(),
+            relay_tls: None,
+            upgrades: None,
+            proxy_protocol: None,
+            trusted_http_proxy: None,
+            maintenance_state: None,
+            listener_tls: None,
+            config_revision_retention: 200,
+            login_limiter: Default::default(),
+            audit: Default::default(),
+            websockets: Default::default(),
+            connections: Arc::new(ConnectionController::default()),
+            auth_limiter: Default::default(),
+            pki_admin: None,
+        },
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let login = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/auth/login",
+        "",
+        "",
+        r#"{"username":"adminuser","password":"AdminSeed!42x"}"#,
+    )
+    .await;
+    assert!(login.starts_with("HTTP/1.1 200 OK"), "{login}");
+    let cookie = response_header(&login, "set-cookie")
+        .and_then(|value| value.split(';').next())
+        .expect("admin cookie")
+        .to_owned();
+    let csrf = response_body(&login)["csrf_token"]
+        .as_str()
+        .expect("CSRF token")
+        .to_owned();
+
+    let created = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/users",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"username":"fieldrtk1","password":"V7!mQ2#pL9@xR4","role":"user"}"#,
+    )
+    .await;
+    assert!(created.starts_with("HTTP/1.1 201 Created"), "{created}");
+    let created = response_body(&created);
+    let user_id = created["user_id"].as_str().expect("generated user ID");
+    assert_ne!(user_id, "fieldrtk1");
+    assert!(user_id.starts_with("u_"));
+    let created_user = accounts.snapshot().user_by_id(user_id).cloned();
+    let created_user = created_user.expect("created user");
+    assert!(created_user.enabled);
+    assert!(created_user.ntrip_enabled);
+    assert!(created_user.web_enabled);
+
+    for username in [
+        "1field",
+        "field-rtk",
+        "field_rtk",
+        "ab",
+        "fieldrtk123456789012345678901234567",
+    ] {
+        let invalid = request_raw(
+            address,
+            &pki,
+            "POST",
+            "/admin/v1/users",
+            "",
+            &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+            &serde_json::json!({
+                "username": username,
+                "password": "V7!mQ2#pL9@xR4",
+                "role": "user"
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(invalid.starts_with("HTTP/1.1 400 Bad Request"), "{invalid}");
+        assert!(
+            invalid.contains("\"code\":\"USERNAME_INVALID\""),
+            "{invalid}"
+        );
+    }
+
+    let weak = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/users",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"username":"weakuser","password":"pass","role":"user"}"#,
+    )
+    .await;
+    assert!(weak.starts_with("HTTP/1.1 400 Bad Request"), "{weak}");
+    assert!(weak.contains("\"code\":\"PASSWORD_WEAK\""), "{weak}");
+
+    let numeric = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/users",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"username":"numericuser","password":"1234","role":"user"}"#,
+    )
+    .await;
+    assert!(numeric.starts_with("HTTP/1.1 201 Created"), "{numeric}");
+
+    let duplicate = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/users",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"username":"FIELDRTK1","password":"K8!nQ3#wM7@bR5","role":"user"}"#,
+    )
+    .await;
+    assert!(
+        duplicate.starts_with("HTTP/1.1 400 Bad Request"),
+        "{duplicate}"
+    );
+    assert!(
+        duplicate.contains("\"code\":\"USERNAME_TAKEN\""),
+        "{duplicate}"
+    );
+
+    let weak_update = request_raw(
+        address,
+        &pki,
+        "PATCH",
+        &format!("/admin/v1/users/{user_id}"),
+        "",
+        &format!(
+            "Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\nIf-Match: \"{}\"\r\n",
+            created["revision"].as_u64().expect("created user revision")
+        ),
+        r#"{"password":"abcd"}"#,
+    )
+    .await;
+    assert!(
+        weak_update.starts_with("HTTP/1.1 400 Bad Request"),
+        "{weak_update}"
+    );
+    assert!(
+        weak_update.contains("\"code\":\"PASSWORD_WEAK\""),
+        "{weak_update}"
+    );
+
+    let ntrip1_mount = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE01","ntrip1_upload_password":"U8!nR3#wK6@bT1","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        ntrip1_mount.starts_with("HTTP/1.1 201 Created"),
+        "{ntrip1_mount}"
+    );
+    let default_owner_mount = request_raw(
+        address,
+        &pki,
+        "GET",
+        "/admin/v1/mountpoints/BASE01",
+        "",
+        &format!("Cookie: {cookie}\r\n"),
+        "",
+    )
+    .await;
+    let default_owner_mount = response_body(&default_owner_mount);
+    assert_eq!(
+        default_owner_mount["mountpoint"]["owner_user_id"],
+        "adminid"
+    );
+    assert_eq!(
+        default_owner_mount["mountpoint"]["has_ntrip1_password"],
+        true
+    );
+
+    let numeric_upload_mount = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE04","ntrip1_upload_password":"1234","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        numeric_upload_mount.starts_with("HTTP/1.1 201 Created"),
+        "{numeric_upload_mount}"
+    );
+
+    let duplicate_mountpoint = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE01","ntrip1_upload_password":"5678","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        duplicate_mountpoint.starts_with("HTTP/1.1 409 Conflict"),
+        "{duplicate_mountpoint}"
+    );
+    assert!(
+        duplicate_mountpoint.contains("\"code\":\"MOUNTPOINT_TAKEN\""),
+        "{duplicate_mountpoint}"
+    );
+
+    let ntrip2_mount = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE02","owner_username":"fieldrtk1","ntrip1_upload_password":"567890123456","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        ntrip2_mount.starts_with("HTTP/1.1 201 Created"),
+        "{ntrip2_mount}"
+    );
+
+    let missing_owner = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE05","owner_username":"missinguser","ntrip1_upload_password":"678901234567","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        missing_owner.starts_with("HTTP/1.1 400 Bad Request"),
+        "{missing_owner}"
+    );
+    assert!(
+        missing_owner.contains("\"code\":\"OWNER_NOT_FOUND\""),
+        "{missing_owner}"
+    );
+
+    let invalid_mount = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"bad-mp","ntrip1_upload_password":"U8!nR3#wK6@bT1","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        invalid_mount.starts_with("HTTP/1.1 400 Bad Request"),
+        "{invalid_mount}"
+    );
+    assert!(
+        invalid_mount.contains("\"code\":\"MOUNTPOINT_INVALID\""),
+        "{invalid_mount}"
+    );
+
+    let short_upload = request_raw(
+        address,
+        &pki,
+        "POST",
+        "/admin/v1/mountpoints",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"BASE03","ntrip1_upload_password":"123","enabled":true,"advertise":true}"#,
+    )
+    .await;
+    assert!(
+        short_upload.starts_with("HTTP/1.1 400 Bad Request"),
+        "{short_upload}"
+    );
+    assert!(
+        short_upload.contains("\"code\":\"PASSWORD_LENGTH_INVALID\""),
+        "{short_upload}"
+    );
+
+    shutdown_tx.send(()).expect("shutdown");
+    server.await.expect("admin task").expect("admin server");
+    let _ = fs::remove_file(account_path);
 }
 
 #[tokio::test]
@@ -859,6 +1312,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         AdminState {
             cluster_id: cluster.clone(),
             caster_id: "caster-admin".to_owned(),
+            node_role: Some("core"),
             token: "secret".to_owned(),
             ready: Arc::clone(&health),
             hub,
@@ -869,6 +1323,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             relay_tls: None,
             upgrades,
             proxy_protocol: None,
+            trusted_http_proxy: None,
             maintenance_state: Some(maintenance_path.clone()),
             listener_tls: None,
             config_revision_retention: 200,
@@ -877,6 +1332,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             websockets: Default::default(),
             connections: Arc::new(ConnectionController::default()),
             auth_limiter: Default::default(),
+            pki_admin: None,
         },
         async move {
             let _ = shutdown_rx.await;
@@ -918,6 +1374,10 @@ async fn admin_writes_blacklist_with_revision_cas() {
         .to_owned();
     let auth = format!("Bearer {auth_token}");
     let auth = auth.as_str();
+    let cluster_status =
+        response_body(&request(address, &pki, "/admin/v1/cluster/status", auth).await);
+    assert_eq!(cluster_status["mode"], "cluster");
+    assert_eq!(cluster_status["node_role"], "core");
 
     let created = request_raw(
         address,
@@ -1026,13 +1486,18 @@ async fn admin_writes_blacklist_with_revision_cas() {
         "/admin/v1/users",
         auth,
         "",
-        r#"{"user_id":"editor-id","username":"editor","password":"secret","role":"user","enabled":true,"ntrip_enabled":true,"web_enabled":true}"#,
+        r#"{"username":"editor","password":"Ed!t0r#Pass42x","role":"user","enabled":true,"ntrip_enabled":true,"web_enabled":true}"#,
     )
     .await;
     assert!(created_user.starts_with("HTTP/1.1 201 Created"));
+    let editor_id = response_body(&created_user)["user_id"]
+        .as_str()
+        .expect("generated editor ID")
+        .to_owned();
     let mut user_revision = body_revision(&created_user);
+    let editor_path = format!("/admin/v1/users/{editor_id}");
     assert!(
-        request(address, &pki, "/admin/v1/users/editor-id", auth)
+        request(address, &pki, &editor_path, auth)
             .await
             .contains("\"username\":\"editor\"")
     );
@@ -1043,7 +1508,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         "/admin/v1/mountpoints",
         auth,
         "",
-        r#"{"mountpoint":"C64","owner_user_id":"editor-id","ntrip1_upload_password":"upload","latitude":31.2,"longitude":121.4,"coverage_radius_m":30000,"str_fields":{"identifier":"Farm 1","network":"RTK-NET","country":"CHN","carrier":"2","navigation_system":"GPS+GLO"},"source_expectation":{"formats":["rtcm3"],"msm_versions":[4]}}"#,
+        r#"{"mountpoint":"C64","owner_username":"editor","ntrip1_upload_password":"Up!0ad#Pass42x","latitude":31.2,"longitude":121.4,"coverage_radius_m":30000,"str_fields":{"identifier":"Farm 1","network":"RTK-NET","country":"CHN","carrier":"2","navigation_system":"GPS+GLO"},"source_expectation":{"formats":["rtcm3"],"msm_versions":[4]}}"#,
     )
     .await;
     assert!(created_mount.starts_with("HTTP/1.1 201 Created"));
@@ -1053,7 +1518,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             address,
             &pki,
             "DELETE",
-            "/admin/v1/users/editor-id",
+            &editor_path,
             auth,
             &format!("If-Match: \"{user_revision}\"\r\n"),
             "",
@@ -1066,7 +1531,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         address,
         &pki,
         "PATCH",
-        "/admin/v1/users/editor-id",
+        &editor_path,
         auth,
         &format!("If-Match: \"{user_revision}\"\r\n"),
         r#"{"enabled":false}"#,
@@ -1079,7 +1544,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             address,
             &pki,
             "PATCH",
-            "/admin/v1/users/editor-id",
+            &editor_path,
             auth,
             &format!("If-Match: \"{}\"\r\n", user_revision - 1),
             r#"{"enabled":true}"#,
@@ -1091,7 +1556,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         address,
         &pki,
         "PATCH",
-        "/admin/v1/users/editor-id",
+        &editor_path,
         auth,
         &format!("If-Match: \"{user_revision}\"\r\n"),
         r#"{"enabled":true}"#,
@@ -1108,7 +1573,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
     .await
     .expect("cluster runtime healthy");
     let c64_permit = runtime
-        .admit_source("editor-id", "C64", "c64-test-connection", 2)
+        .admit_source(&editor_id, "C64", "c64-test-connection", 2)
         .await
         .expect("C64 source admission");
     let c64_record = StrRecord::from_profile("C64", &DataProfile::default());
@@ -1184,7 +1649,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
     assert_eq!(mountpoint["source_expectation"]["msm_versions"][1], 7);
     assert!(mountpoint.get("ntrip1_upload_password").is_none());
     assert!(mountpoint.get("ntrip1_upload_password_hash").is_none());
-    assert!(accounts.snapshot().user_by_id("editor-id").is_some());
+    assert!(accounts.snapshot().user_by_id(&editor_id).is_some());
     assert!(
         request_raw(
             address,
@@ -1223,7 +1688,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         address,
         &pki,
         "DELETE",
-        "/admin/v1/users/editor-id",
+        &editor_path,
         auth,
         &format!("If-Match: \"{user_revision}\"\r\n"),
         "",
@@ -1238,7 +1703,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         "/admin/v1/users",
         auth,
         "",
-        r#"{"user_id":"admin-http","username":"admin-http","password":"admin-password","role":"admin","enabled":true,"ntrip_enabled":false,"web_enabled":true}"#,
+        r#"{"username":"adminhttp","password":"Adm!n#Pass42x","role":"admin","enabled":true,"ntrip_enabled":false,"web_enabled":true}"#,
     )
     .await;
     assert!(admin_user.starts_with("HTTP/1.1 201 Created"));
@@ -1249,7 +1714,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         "/admin/v1/auth/login",
         "",
         "",
-        r#"{"username":"admin-http","password":"admin-password"}"#,
+        r#"{"username":"adminhttp","password":"Adm!n#Pass42x"}"#,
     )
     .await;
     assert!(login.starts_with("HTTP/1.1 200 OK"));
@@ -1276,7 +1741,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             "",
         )
         .await
-        .contains("\"username\":\"admin-http\"")
+        .contains("\"username\":\"adminhttp\"")
     );
     assert!(
         request_raw(
@@ -1286,7 +1751,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             "/admin/v1/users",
             "",
             &format!("Cookie: {cookie}\r\n"),
-            r#"{"user_id":"csrf-user","username":"csrf-user","password":"secret"}"#,
+            r#"{"username":"csrfuser","password":"Csr!f#Pass42x"}"#,
         )
         .await
         .starts_with("HTTP/1.1 403 Forbidden")
@@ -1299,7 +1764,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             "/admin/v1/users",
             "",
             &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
-            r#"{"user_id":"csrf-user","username":"csrf-user","password":"secret"}"#,
+            r#"{"username":"csrfuser","password":"Csr!f#Pass42x"}"#,
         )
         .await
         .starts_with("HTTP/1.1 201 Created")
@@ -1604,6 +2069,62 @@ async fn admin_writes_blacklist_with_revision_cas() {
     assert_eq!(snapshot.config.source_health.crc_error_ratio_max, 0.2);
     let revisions = request(address, &pki, "/admin/v1/config/revisions?limit=10", auth).await;
     assert!(revisions.contains("\"generation\":2"));
+    let near_name = request_raw(
+        address,
+        &pki,
+        "GET",
+        "/admin/v1/near/mountpoint",
+        "",
+        &format!("Cookie: {cookie}\r\n"),
+        "",
+    )
+    .await;
+    assert!(near_name.starts_with("HTTP/1.1 200 OK"), "{near_name}");
+    assert_eq!(response_body(&near_name)["mountpoint"], "AUTO_NEAR");
+    let unchanged_near = request_raw(
+        address,
+        &pki,
+        "PUT",
+        "/admin/v1/near/mountpoint",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"AUTO_NEAR"}"#,
+    )
+    .await;
+    assert!(unchanged_near.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(response_body(&unchanged_near)["unchanged"], true);
+    assert_eq!(response_body(&unchanged_near)["generation"], 2);
+    let updated_near = request_raw(
+        address,
+        &pki,
+        "PUT",
+        "/admin/v1/near/mountpoint",
+        "",
+        &format!("Cookie: {cookie}\r\nX-CSRF-Token: {csrf}\r\n"),
+        r#"{"mountpoint":"CLUSTER_NEAR"}"#,
+    )
+    .await;
+    assert!(updated_near.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(response_body(&updated_near)["mountpoint"], "CLUSTER_NEAR");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if runtime
+                .config_snapshot()
+                .await
+                .is_some_and(|snapshot| snapshot.config.near_mountpoint == "CLUSTER_NEAR")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("near mountpoint config watch");
+    let cluster_near = response_body(&request(address, &pki, "/admin/v1/near", auth).await);
+    assert_eq!(cluster_near["mountpoint"], "CLUSTER_NEAR");
+    let cluster_near_clients =
+        response_body(&request(address, &pki, "/admin/v1/near/clients", auth).await);
+    assert_eq!(cluster_near_clients["mountpoint"], "CLUSTER_NEAR");
     assert!(revisions.contains("\"revision\":"));
     assert!(
         request_raw(
@@ -1616,7 +2137,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
             "{}",
         )
         .await
-        .contains("\"generation\":2")
+        .contains("\"generation\":3")
     );
     Box::pin(async {
         accounts
@@ -1752,7 +2273,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
                 schema_version: 1,
                 mod_revision: 1,
                 mountpoint: "BATCH".to_owned(),
-                owner_user_id: "batch-user".to_owned(),
+                owner_user_id: Some("batch-user".to_owned()),
                 enabled: true,
                 ntrip1_upload_password_hash: None,
                 advertise: true,
@@ -1949,7 +2470,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
                 schema_version: 1,
                 mod_revision: 1,
                 mountpoint: "INUSE".to_owned(),
-                owner_user_id: "in-use-user".to_owned(),
+                owner_user_id: Some("in-use-user".to_owned()),
                 enabled: true,
                 ntrip1_upload_password_hash: None,
                 advertise: false,
@@ -2022,7 +2543,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
         .expect("in-use mountpoint snapshot");
     let current_revision = current_mount.mod_revision;
     let mut detached = current_mount;
-    detached.owner_user_id = "admin-api".to_owned();
+        detached.owner_user_id = Some("admin-api".to_owned());
     accounts
         .upsert_mountpoint(detached, Some(current_revision))
         .await
@@ -2289,6 +2810,12 @@ async fn admin_writes_blacklist_with_revision_cas() {
     assert_eq!(migrated["mountpoint"]["owner_user_id"], "new-owner");
     })
     .await;
+    let generation_before_rollback = runtime
+        .config_snapshot()
+        .await
+        .expect("config before rollback")
+        .config
+        .generation;
     let preview = request_raw(
         address,
         &pki,
@@ -2300,7 +2827,10 @@ async fn admin_writes_blacklist_with_revision_cas() {
     )
     .await;
     assert!(preview.starts_with("HTTP/1.1 200 OK"));
-    assert!(preview.contains("\"result_generation\":3"));
+    assert!(preview.contains(&format!(
+        "\"result_generation\":{}",
+        generation_before_rollback.saturating_add(1)
+    )));
     let operation = request_raw(
         address,
         &pki,

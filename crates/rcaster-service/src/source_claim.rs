@@ -316,7 +316,12 @@ pub(crate) async fn claim_source_with_guards(
             return Ok(prepared.finalize(revision));
         }
         if !additional_compares.is_empty() {
-            return Err(ClaimError::GuardFailed);
+            let claim_exists = !client
+                .get(prepared.claim_key.clone(), None)
+                .await?
+                .kvs()
+                .is_empty();
+            return Err(classify_guarded_claim_failure(claim_exists));
         }
     }
     Err(ClaimError::GenerationConflict)
@@ -702,9 +707,17 @@ fn validate_mountpoint(value: &str) -> Result<(), ClaimError> {
     Ok(())
 }
 
+fn classify_guarded_claim_failure(claim_exists: bool) -> ClaimError {
+    if claim_exists {
+        ClaimError::AlreadyClaimed
+    } else {
+        ClaimError::GuardFailed
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ClaimError, validate_mountpoint};
+    use super::{ClaimError, classify_guarded_claim_failure, validate_mountpoint};
 
     #[test]
     fn rejects_mountpoints_that_escape_the_etcd_key_segment() {
@@ -721,5 +734,17 @@ mod tests {
     #[test]
     fn accepts_the_documented_mountpoint_character_set() {
         validate_mountpoint("C63-east_1.test").expect("valid mountpoint");
+    }
+
+    #[test]
+    fn existing_claim_is_reported_as_conflict_not_guard_failure() {
+        assert!(matches!(
+            classify_guarded_claim_failure(true),
+            ClaimError::AlreadyClaimed
+        ));
+        assert!(matches!(
+            classify_guarded_claim_failure(false),
+            ClaimError::GuardFailed
+        ));
     }
 }

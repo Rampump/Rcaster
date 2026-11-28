@@ -86,6 +86,20 @@ pub async fn resolve_client_ip(
     .map_err(|_| ProxyProtocolError::Timeout)?
 }
 
+pub fn forwarded_client_ip(
+    peer_ip: IpAddr,
+    forwarded_for: Option<&str>,
+    trusted: Option<&ProxyProtocolConfig>,
+) -> IpAddr {
+    if !trusted.is_some_and(|trusted| trusted.trusts(peer_ip)) {
+        return peer_ip;
+    }
+    forwarded_for
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(peer_ip)
+}
+
 async fn resolve_client_ip_inner(
     stream: &mut TcpStream,
     peer_ip: IpAddr,
@@ -292,7 +306,7 @@ impl IpCidr {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{ProxyProtocolConfig, parse_v1, parse_v2};
+    use super::{ProxyProtocolConfig, forwarded_client_ip, parse_v1, parse_v2};
 
     #[test]
     fn parses_proxy_v1_ipv4_and_ipv6() {
@@ -351,5 +365,35 @@ mod tests {
         assert!(!config.trusts("10.21.0.42".parse().unwrap()));
         assert!(config.trusts("2001:db8::42".parse().unwrap()));
         assert!(!config.trusts("2001:db9::42".parse().unwrap()));
+    }
+
+    #[test]
+    fn forwarded_ip_requires_a_trusted_immediate_proxy() {
+        let trusted =
+            ProxyProtocolConfig::new(&["127.0.0.1/32".to_owned()]).expect("trusted proxy");
+        assert_eq!(
+            forwarded_client_ip(
+                "127.0.0.1".parse().unwrap(),
+                Some("198.51.100.10"),
+                Some(&trusted),
+            ),
+            "198.51.100.10".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            forwarded_client_ip(
+                "192.0.2.1".parse().unwrap(),
+                Some("198.51.100.10"),
+                Some(&trusted),
+            ),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            forwarded_client_ip(
+                "127.0.0.1".parse().unwrap(),
+                Some("not-an-ip"),
+                Some(&trusted),
+            ),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
     }
 }
