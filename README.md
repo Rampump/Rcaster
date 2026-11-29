@@ -26,8 +26,6 @@ RTCM、BINEX、CMR 和 NMEA 数据，并将差分改正数据低延迟地转发�
 提供源站准入、用户和 IP 配额、跨节点配额协调、源站 fencing、NEAR 虚拟源、
 跨节点 Relay、管理门户、公网地图、统一节点 PKI、审计和签名滚动升级。
 
-**产品品牌：** [2RTK.com](https://2rtk.com) <br>
-**软件名称：** Rcaster <br>
 **主要场景：** 大中型地区的 RTK物理 网络、区域 Caster 服务、多节点边缘部署
 
 ## Rcaster
