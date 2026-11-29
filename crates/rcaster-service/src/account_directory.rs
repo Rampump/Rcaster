@@ -15,10 +15,10 @@ use tokio::{
 };
 
 use crate::{
-    ETCD_WATCH_IDLE_TIMEOUT,
     account_store::{AccountStore, StoreError},
     admin_auth::ApiToken,
     blacklist::{BlacklistError, BlacklistRule},
+    etcd_watch::{WatchHeartbeat, WatchPoll},
     etcd_watch_metrics::{EtcdWatchMetrics, WatchLane},
 };
 
@@ -1180,35 +1180,37 @@ async fn run_account_watch(
         };
         directory.healthy.store(true, Ordering::Release);
         let mut watch_revision = initial_revision;
+        let mut heartbeat = WatchHeartbeat::new();
         loop {
-            let response = tokio::select! {
-                _ = &mut *stop => return,
-                response = tokio::time::timeout(ETCD_WATCH_IDLE_TIMEOUT, stream.message()) => response,
-            };
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                directory.watch_metrics.record_recovery(WatchLane::Accounts);
-                directory.healthy.store(false, Ordering::Release);
-                let reconnect = tokio::select! {
-                    _ = &mut *stop => return,
-                    stream = client.watch(
-                        prefix.clone(),
-                        Some(
-                            WatchOptions::new()
-                                .with_prefix()
-                                .with_start_revision(watch_revision + 1)
-                                .with_progress_notify(),
-                        ),
-                    ) => stream,
-                };
-                match reconnect {
-                    Ok(next) => {
-                        stream = next;
-                        directory.healthy.store(true, Ordering::Release);
-                        continue;
-                    }
-                    Err(_) => {
-                        directory.watch_metrics.record_recovery(WatchLane::Accounts);
-                        break;
+            let response = match heartbeat.poll(&mut stream, Some(stop)).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => {
+                    directory.watch_metrics.record_recovery(WatchLane::Accounts);
+                    directory.healthy.store(false, Ordering::Release);
+                    let reconnect = tokio::select! {
+                        _ = &mut *stop => return,
+                        stream = client.watch(
+                            prefix.clone(),
+                            Some(
+                                WatchOptions::new()
+                                    .with_prefix()
+                                    .with_start_revision(watch_revision + 1)
+                                    .with_progress_notify(),
+                            ),
+                        ) => stream,
+                    };
+                    match reconnect {
+                        Ok(next) => {
+                            stream = next;
+                            heartbeat = WatchHeartbeat::new();
+                            directory.healthy.store(true, Ordering::Release);
+                            continue;
+                        }
+                        Err(_) => {
+                            directory.watch_metrics.record_recovery(WatchLane::Accounts);
+                            break;
+                        }
                     }
                 }
             };

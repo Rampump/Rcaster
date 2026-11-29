@@ -7,8 +7,8 @@ use etcd_client::{Client, EventType, GetOptions, WatchOptions};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
-    ETCD_WATCH_IDLE_TIMEOUT,
     admission::{AdmissionError, SessionRecord},
+    etcd_watch::{WatchHeartbeat, WatchPoll},
 };
 
 pub struct SessionWatcher {
@@ -93,13 +93,12 @@ async fn run_session_watch(
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => continue,
             }
         };
+        let mut heartbeat = WatchHeartbeat::new();
         loop {
-            let response = tokio::select! {
-                _ = &mut *stop => return,
-                response = tokio::time::timeout(ETCD_WATCH_IDLE_TIMEOUT, stream.message()) => response,
-            };
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                break;
+            let response = match heartbeat.poll(&mut stream, Some(stop)).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => break,
             };
             if response.canceled() {
                 break;

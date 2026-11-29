@@ -70,6 +70,31 @@ async fn config_watcher_advances_generation_and_flags_invalid_updates() {
 }
 
 #[tokio::test]
+async fn config_watcher_stays_healthy_while_idle() {
+    let cluster = unique("config-watch-idle");
+    let mut admin = connect().await;
+    publish_config(&mut admin, &cluster, CasterConfig::new(1))
+        .await
+        .expect("publish config");
+    let watcher = ConfigWatcher::start(connect().await, &cluster)
+        .await
+        .expect("start watcher");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !watcher.is_healthy() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("initial config watch health");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    while tokio::time::Instant::now() < deadline {
+        assert!(watcher.is_healthy(), "idle config watch became unhealthy");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    watcher.shutdown().await;
+}
+
+#[tokio::test]
 async fn config_watcher_converges_after_one_thousand_updates() {
     let cluster = unique("config-watch-soak");
     let mut admin = connect().await;

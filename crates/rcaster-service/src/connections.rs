@@ -11,6 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::{sync::watch, task::JoinHandle};
 
+use crate::etcd_watch::{WatchHeartbeat, WatchPoll};
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LocalSession {
     pub session_id: String,
@@ -287,12 +289,15 @@ async fn watch_user_access(
             continue;
         };
         controller.set_watch_lane(health_lane, true);
+        let mut heartbeat = WatchHeartbeat::new();
         loop {
-            let response =
-                tokio::time::timeout(crate::ETCD_WATCH_IDLE_TIMEOUT, stream.message()).await;
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                controller.set_watch_lane(health_lane, false);
-                break;
+            let response = match heartbeat.poll(&mut stream, None).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => {
+                    controller.set_watch_lane(health_lane, false);
+                    break;
+                }
             };
             if response.canceled() {
                 controller.set_watch_lane(health_lane, false);
@@ -373,12 +378,15 @@ async fn watch_commands(
             continue;
         };
         controller.set_watch_lane(health_lane, true);
+        let mut heartbeat = WatchHeartbeat::new();
         loop {
-            let response =
-                tokio::time::timeout(crate::ETCD_WATCH_IDLE_TIMEOUT, stream.message()).await;
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                controller.set_watch_lane(health_lane, false);
-                break;
+            let response = match heartbeat.poll(&mut stream, None).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => {
+                    controller.set_watch_lane(health_lane, false);
+                    break;
+                }
             };
             if response.canceled() {
                 controller.set_watch_lane(health_lane, false);

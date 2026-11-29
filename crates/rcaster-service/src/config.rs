@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
-    ETCD_WATCH_IDLE_TIMEOUT,
+    etcd_watch::{WatchHeartbeat, WatchPoll},
     etcd_watch_metrics::{EtcdWatchMetrics, WatchLane},
 };
 
@@ -461,15 +461,16 @@ async fn run_config_watch(
             continue;
         };
         healthy.store(true, Ordering::Release);
+        let mut heartbeat = WatchHeartbeat::new();
 
         loop {
-            let response = tokio::select! {
-                _ = &mut *stop => return,
-                response = tokio::time::timeout(ETCD_WATCH_IDLE_TIMEOUT, stream.message()) => response,
-            };
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                metrics.record_recovery(WatchLane::Config);
-                break;
+            let response = match heartbeat.poll(&mut stream, Some(stop)).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => {
+                    metrics.record_recovery(WatchLane::Config);
+                    break;
+                }
             };
             if let Some(header) = response.header() {
                 metrics.observe(

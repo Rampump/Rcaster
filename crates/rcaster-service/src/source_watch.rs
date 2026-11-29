@@ -11,7 +11,7 @@ use rcaster_core::str_record::StrRecord;
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{
-    ETCD_WATCH_IDLE_TIMEOUT,
+    etcd_watch::{WatchHeartbeat, WatchPoll},
     etcd_watch_metrics::{EtcdWatchMetrics, WatchLane},
     source_claim::{ClaimError, SourceRoute, decode_source_route},
 };
@@ -151,15 +151,16 @@ async fn run_source_watch(
             continue;
         };
         healthy.store(true, Ordering::Release);
+        let mut heartbeat = WatchHeartbeat::new();
 
         'watch: loop {
-            let response = tokio::select! {
-                _ = &mut *stop => return,
-                response = tokio::time::timeout(ETCD_WATCH_IDLE_TIMEOUT, stream.message()) => response,
-            };
-            let Some(Some(response)) = response.ok().and_then(Result::ok) else {
-                metrics.record_recovery(WatchLane::Sources);
-                break;
+            let response = match heartbeat.poll(&mut stream, Some(stop)).await {
+                WatchPoll::Response(response) => response,
+                WatchPoll::Stopped => return,
+                WatchPoll::Closed | WatchPoll::IdleTimeout | WatchPoll::ProgressFailed => {
+                    metrics.record_recovery(WatchLane::Sources);
+                    break;
+                }
             };
             let response_revision = response
                 .header()
