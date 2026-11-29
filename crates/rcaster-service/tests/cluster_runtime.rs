@@ -3,7 +3,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use etcd_client::{Client, ConnectOptions};
+use etcd_client::{Client, ConnectOptions, GetOptions};
 use rcaster_core::{
     protocol::{DataFormat, DataProfile},
     str_record::StrRecord,
@@ -44,14 +44,6 @@ async fn concurrent_shared_admissions_share_the_coordinator_batch() {
     )
     .await
     .expect("shared runtime");
-    let before = admin
-        .get("/__rcaster_revision_probe", None)
-        .await
-        .expect("revision read")
-        .header()
-        .expect("revision header")
-        .revision();
-
     let mut tasks = tokio::task::JoinSet::new();
     for index in 0..8 {
         let shared = shared.clone();
@@ -70,17 +62,25 @@ async fn concurrent_shared_admissions_share_the_coordinator_batch() {
     while let Some(result) = tasks.join_next().await {
         result.expect("admission task").expect("admission");
     }
-    let after = admin
-        .get("/__rcaster_revision_probe", None)
+    let sessions = admin
+        .get(
+            format!("/rcaster/{cluster}/online/users/"),
+            Some(GetOptions::new().with_prefix()),
+        )
         .await
-        .expect("revision read")
-        .header()
-        .expect("revision header")
-        .revision();
+        .expect("session read");
+    assert_eq!(sessions.kvs().len(), 8);
+    let mut revisions = sessions
+        .kvs()
+        .iter()
+        .map(etcd_client::KeyValue::mod_revision)
+        .collect::<Vec<_>>();
+    revisions.sort_unstable();
+    revisions.dedup();
     assert!(
-        after.saturating_sub(before) <= 2,
-        "eight concurrent admissions should share one etcd batch, revisions advanced by {}",
-        after.saturating_sub(before)
+        revisions.len() <= 2,
+        "eight concurrent admissions should share at most two etcd batches, used {}",
+        revisions.len()
     );
 
     shared.shutdown().await.expect("runtime shutdown");
