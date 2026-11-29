@@ -2356,7 +2356,7 @@ async fn admin_writes_blacklist_with_revision_cas() {
     .expect("session drop completion");
     let commands = etcd
         .get(
-            format!("/rcaster/{}/online/commands/caster-admin/", cluster),
+            format!("/rcaster/{cluster}/online/commands/caster-admin/"),
             Some(GetOptions::new().with_prefix()),
         )
         .await
