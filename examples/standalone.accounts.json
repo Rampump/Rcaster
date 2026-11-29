@@ -3,6 +3,20 @@
     {
       "schema_version": 1,
       "mod_revision": 1,
+      "user_id": "admin",
+      "username": "admin",
+      "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$+nnV/m3MzbbBSbGj3kzR9Q$+LuTN6Yq3hGVQBJcLW8+dSe8FgKDczA5BlSjPTlrnXY",
+      "auth_version": 1,
+      "enabled": true,
+      "ntrip_enabled": false,
+      "web_enabled": true,
+      "role": "admin",
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z"
+    },
+    {
+      "schema_version": 1,
+      "mod_revision": 1,
       "user_id": "owner-id",
       "username": "owner",
       "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$5h0tQ12kLI/I7eXwIOKLDg$xyNhl6pJkANHrKA09mKnAFbZJ5oKl6/ciBn3tlRxTWE",
