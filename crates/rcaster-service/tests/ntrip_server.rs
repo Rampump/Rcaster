@@ -378,7 +378,10 @@ async fn near_selects_source_from_gga_header_and_forwards_rtcm3() {
     source.write_all(&frame).await.expect("admission frame");
     let table = sourcetable_response(address).await;
     assert!(table.contains("STR;AUTO_NEAR;NEAR;RTCM 3;"));
-    assert!(table.contains(";1;0;RCaster;none;N;N;0;virtual=near"));
+    assert!(table.contains(&format!(
+        ";1;0;Rcaster {};none;N;N;0;virtual=near",
+        env!("CARGO_PKG_VERSION")
+    )));
 
     let gga = nmea_gga(30.0, 0.0);
     let mut client = TcpStream::connect(address).await.expect("near connect");
@@ -828,7 +831,7 @@ async fn ntrip2_sourcetable_keep_alive_accepts_another_request() {
         .await
         .expect("first request");
     let first = read_http_response(&mut client).await;
-    assert!(first.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(first.starts_with(b"SOURCETABLE 200 OK\r\n"));
     assert!(windows_contains(&first, b"Connection: keep-alive\r\n"));
     assert!(windows_contains(&first, b"ENDSOURCETABLE"));
 
@@ -839,7 +842,7 @@ async fn ntrip2_sourcetable_keep_alive_accepts_another_request() {
         .await
         .expect("second request");
     let second = read_http_response(&mut client).await;
-    assert!(second.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(second.starts_with(b"SOURCETABLE 200 OK\r\n"));
     assert!(windows_contains(&second, b"ENDSOURCETABLE"));
 
     shutdown_tx.send(()).expect("shutdown");
