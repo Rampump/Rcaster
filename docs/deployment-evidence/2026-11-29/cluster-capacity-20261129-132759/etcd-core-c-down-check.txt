@@ -1,0 +1,22 @@
+2026-11-29T05:45:20Z
+{"level":"warn","ts":"2026-11-29T13:45:21.002536+0800","caller":"flags/flag.go:94","msg":"unrecognized environment variable","environment-variable":"ETCDCTL_API=3"}
+{"level":"warn","ts":"2026-11-29T13:45:26.025192+0800","logger":"client","caller":"v3/retry_interceptor.go:68","msg":"retrying of unary invoker failed","target":"etcd-endpoints://0x39ab7906000/134.175.139.223:2379","peer":"Peer{Addr: <nil>, LocalAddr: <nil>, AuthInfo: <nil>}","method":"/etcdserverpb.KV/Range","attempt":0,"error":"rpc error: code = DeadlineExceeded desc = latest balancer error: connection error: desc = \"transport: Error while dialing: dial tcp 134.175.139.223:2379: connect: connection refused\""}
+https://101.33.212.76:2379 is healthy: successfully committed proposal: took = 21.836922ms
+https://139.199.14.2:2379 is healthy: successfully committed proposal: took = 19.610855ms
+https://134.175.139.223:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+Error: unhealthy cluster
+# HELP rcaster_ready Node readiness.
+# TYPE rcaster_ready gauge
+rcaster_ready 1
+# HELP rcaster_active_sources Local ACTIVE sources.
+# TYPE rcaster_active_sources gauge
+rcaster_active_sources 1
+# HELP rcaster_subscribers Local subscribers.
+# TYPE rcaster_subscribers gauge
+rcaster_subscribers 4
+# HELP rcaster_connections Active listener connections.
+# TYPE rcaster_connections gauge
+rcaster_connections 5
+# HELP rcaster_sessions Cluster sessions visible to this Caster.
+# TYPE rcaster_sessions gauge
+rcaster_sessions 1

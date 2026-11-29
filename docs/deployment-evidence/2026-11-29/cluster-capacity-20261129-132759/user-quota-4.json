@@ -1,0 +1,92 @@
+{
+  "pass": false,
+  "preflight": {
+    "ok": true,
+    "attempts": 17,
+    "response": "ICY 200 OK"
+  },
+  "final": {
+    "elapsed_s": 5.502,
+    "endpoint": "101.33.212.76:2101/MPCOREA",
+    "target_connections": 4,
+    "started": 4,
+    "accepted": 0,
+    "rejected": 4,
+    "failed": 0,
+    "active": 0,
+    "closed_early": 0,
+    "bytes": 0,
+    "responses": {
+      "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 4
+    }
+  },
+  "expected_accepted_min": 3,
+  "snapshots": [
+    {
+      "elapsed_s": 1.015,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 4,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 3.038,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 4,
+      "started": 4,
+      "accepted": 0,
+      "rejected": 4,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 4
+      }
+    },
+    {
+      "elapsed_s": 5.061,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 4,
+      "started": 4,
+      "accepted": 0,
+      "rejected": 4,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 4
+      }
+    }
+  ],
+  "rejected_details": [
+    {
+      "index": 2,
+      "attempts": 3,
+      "response": "IncompleteReadError: 0 bytes read on a total of undefined expected bytes"
+    },
+    {
+      "index": 3,
+      "attempts": 3,
+      "response": "IncompleteReadError: 0 bytes read on a total of undefined expected bytes"
+    },
+    {
+      "index": 1,
+      "attempts": 3,
+      "response": "IncompleteReadError: 0 bytes read on a total of undefined expected bytes"
+    },
+    {
+      "index": 0,
+      "attempts": 3,
+      "response": "IncompleteReadError: 0 bytes read on a total of undefined expected bytes"
+    }
+  ],
+  "error_details": []
+}

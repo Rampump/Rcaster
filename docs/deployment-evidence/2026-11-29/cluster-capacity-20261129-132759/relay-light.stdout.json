@@ -1,0 +1,39 @@
+{
+  "targets": [
+    {
+      "name": "core-a-local-to-core-a-relay",
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "bytes": 11480,
+      "response": "ICY 200 OK\r\n\r\n",
+      "error": ""
+    },
+    {
+      "name": "core-b-local-to-core-a-relay",
+      "endpoint": "139.199.14.2:2101/MPCOREA",
+      "bytes": 11829,
+      "response": "ICY 200 OK\r\n\r\n",
+      "error": ""
+    },
+    {
+      "name": "core-c-local-to-core-a-relay",
+      "endpoint": "134.175.139.223:2101/MPCOREA",
+      "bytes": 0,
+      "response": "",
+      "error": ""
+    },
+    {
+      "name": "edge-01-local-to-core-a-relay",
+      "endpoint": "43.142.126.162:2101/MPCOREA",
+      "bytes": 0,
+      "response": "",
+      "error": ""
+    },
+    {
+      "name": "edge-win-local-to-core-a-relay",
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "bytes": 0,
+      "response": "",
+      "error": "ConnectionRefusedError: [WinError 10061] No connection could be made because the target machine actively refused it"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "elapsed_s": 6.193,
+  "endpoint": "101.33.212.76:2101/MPCOREA",
+  "target_connections": 2,
+  "started": 2,
+  "accepted": 2,
+  "rejected": 0,
+  "failed": 0,
+  "active": 0,
+  "closed_early": 0,
+  "bytes": 11112,
+  "responses": {
+    "ICY 200 OK": 2
+  }
+}

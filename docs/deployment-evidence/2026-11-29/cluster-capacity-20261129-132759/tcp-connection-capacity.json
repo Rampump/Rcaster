@@ -1,0 +1,84 @@
+{
+  "attempted": 3100,
+  "client_opened": 3100,
+  "client_connect_failures": [],
+  "client_failure_count": 0,
+  "ramp_elapsed_s": 6.217,
+  "server_connection_peak": 3000.0,
+  "configured_max_connections": 3000,
+  "samples": [
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    },
+    {
+      "connections": 3000.0,
+      "ready": 1.0,
+      "subscribers": 0.0,
+      "sessions": 1.0
+    }
+  ],
+  "pass": true
+}

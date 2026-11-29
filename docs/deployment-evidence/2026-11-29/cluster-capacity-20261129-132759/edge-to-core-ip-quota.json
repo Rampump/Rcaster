@@ -1,0 +1,145 @@
+{
+  "pass": true,
+  "preflight": {
+    "ok": true,
+    "attempts": 1,
+    "response": "ICY 200 OK"
+  },
+  "final": {
+    "elapsed_s": 10.904,
+    "endpoint": "101.33.212.76:2101/MPCOREA",
+    "target_connections": 24,
+    "started": 24,
+    "accepted": 16,
+    "rejected": 8,
+    "failed": 0,
+    "active": 0,
+    "closed_early": 0,
+    "bytes": 134208,
+    "responses": {
+      "ICY 200 OK": 16,
+      "HTTP/1.1 429 Too Many Requests": 8
+    }
+  },
+  "expected_accepted_min": 16,
+  "snapshots": [
+    {
+      "elapsed_s": 1.001,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 24,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 3.004,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 24,
+      "started": 16,
+      "accepted": 16,
+      "rejected": 0,
+      "failed": 0,
+      "active": 16,
+      "closed_early": 0,
+      "bytes": 14864,
+      "responses": {
+        "ICY 200 OK": 16
+      }
+    },
+    {
+      "elapsed_s": 5.006,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 24,
+      "started": 16,
+      "accepted": 16,
+      "rejected": 0,
+      "failed": 0,
+      "active": 16,
+      "closed_early": 0,
+      "bytes": 44784,
+      "responses": {
+        "ICY 200 OK": 16
+      }
+    },
+    {
+      "elapsed_s": 7.008,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 24,
+      "started": 24,
+      "accepted": 16,
+      "rejected": 8,
+      "failed": 0,
+      "active": 16,
+      "closed_early": 0,
+      "bytes": 74896,
+      "responses": {
+        "ICY 200 OK": 16,
+        "HTTP/1.1 429 Too Many Requests": 8
+      }
+    },
+    {
+      "elapsed_s": 9.011,
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "target_connections": 24,
+      "started": 24,
+      "accepted": 16,
+      "rejected": 8,
+      "failed": 0,
+      "active": 16,
+      "closed_early": 0,
+      "bytes": 104576,
+      "responses": {
+        "ICY 200 OK": 16,
+        "HTTP/1.1 429 Too Many Requests": 8
+      }
+    }
+  ],
+  "rejected_details": [
+    {
+      "index": 23,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 4,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 1,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 0,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 5,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 12,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 10,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    },
+    {
+      "index": 3,
+      "attempts": 10,
+      "response": "HTTP/1.1 429 Too Many Requests"
+    }
+  ],
+  "error_details": []
+}

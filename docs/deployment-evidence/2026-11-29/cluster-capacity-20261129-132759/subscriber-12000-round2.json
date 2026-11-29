@@ -1,0 +1,423 @@
+{
+  "pass": false,
+  "preflight": {
+    "ok": true,
+    "attempts": 1,
+    "response": "ICY 200 OK"
+  },
+  "final": {
+    "elapsed_s": 51.289,
+    "endpoint": "127.0.0.1:2101/MPCOREA",
+    "target_connections": 12000,
+    "started": 12000,
+    "accepted": 11999,
+    "rejected": 1,
+    "failed": 0,
+    "active": 0,
+    "closed_early": 0,
+    "bytes": 445880555,
+    "responses": {
+      "ICY 200 OK": 11999,
+      "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+    }
+  },
+  "expected_accepted_min": 12000,
+  "snapshots": [
+    {
+      "elapsed_s": 1.028,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 599,
+      "accepted": 599,
+      "rejected": 0,
+      "failed": 0,
+      "active": 599,
+      "closed_early": 0,
+      "bytes": 368016,
+      "responses": {
+        "ICY 200 OK": 599
+      }
+    },
+    {
+      "elapsed_s": 3.029,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 1796,
+      "accepted": 1796,
+      "rejected": 0,
+      "failed": 0,
+      "active": 1796,
+      "closed_early": 0,
+      "bytes": 2748443,
+      "responses": {
+        "ICY 200 OK": 1796
+      }
+    },
+    {
+      "elapsed_s": 5.031,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 2995,
+      "accepted": 2995,
+      "rejected": 0,
+      "failed": 0,
+      "active": 2995,
+      "closed_early": 0,
+      "bytes": 7345364,
+      "responses": {
+        "ICY 200 OK": 2995
+      }
+    },
+    {
+      "elapsed_s": 7.033,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 4193,
+      "accepted": 4193,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4193,
+      "closed_early": 0,
+      "bytes": 14045110,
+      "responses": {
+        "ICY 200 OK": 4193
+      }
+    },
+    {
+      "elapsed_s": 9.034,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 5391,
+      "accepted": 5391,
+      "rejected": 0,
+      "failed": 0,
+      "active": 5391,
+      "closed_early": 0,
+      "bytes": 22974732,
+      "responses": {
+        "ICY 200 OK": 5391
+      }
+    },
+    {
+      "elapsed_s": 11.035,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 6589,
+      "accepted": 6589,
+      "rejected": 0,
+      "failed": 0,
+      "active": 6589,
+      "closed_early": 0,
+      "bytes": 34089843,
+      "responses": {
+        "ICY 200 OK": 6589
+      }
+    },
+    {
+      "elapsed_s": 13.065,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 7805,
+      "accepted": 7805,
+      "rejected": 0,
+      "failed": 0,
+      "active": 7805,
+      "closed_early": 0,
+      "bytes": 47519083,
+      "responses": {
+        "ICY 200 OK": 7805
+      }
+    },
+    {
+      "elapsed_s": 15.085,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 9013,
+      "accepted": 9013,
+      "rejected": 0,
+      "failed": 0,
+      "active": 9013,
+      "closed_early": 0,
+      "bytes": 63217573,
+      "responses": {
+        "ICY 200 OK": 9013
+      }
+    },
+    {
+      "elapsed_s": 17.086,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 10211,
+      "accepted": 10211,
+      "rejected": 0,
+      "failed": 0,
+      "active": 10211,
+      "closed_early": 0,
+      "bytes": 80971485,
+      "responses": {
+        "ICY 200 OK": 10211
+      }
+    },
+    {
+      "elapsed_s": 19.086,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 11409,
+      "accepted": 11409,
+      "rejected": 0,
+      "failed": 0,
+      "active": 11409,
+      "closed_early": 0,
+      "bytes": 100913721,
+      "responses": {
+        "ICY 200 OK": 11409
+      }
+    },
+    {
+      "elapsed_s": 21.344,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 11999,
+      "accepted": 11999,
+      "rejected": 0,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 122487623,
+      "responses": {
+        "ICY 200 OK": 11999
+      }
+    },
+    {
+      "elapsed_s": 23.346,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 11999,
+      "accepted": 11999,
+      "rejected": 0,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 144469791,
+      "responses": {
+        "ICY 200 OK": 11999
+      }
+    },
+    {
+      "elapsed_s": 25.351,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 166451959,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 27.353,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 188362133,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 29.355,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 210020328,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 31.358,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 231642526,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 33.36,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 253120736,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 35.363,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 274670940,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 37.366,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 296365132,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 39.369,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 317723352,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 41.372,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 338841592,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 43.374,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 360079822,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 45.377,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 381210061,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 47.38,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 402520285,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    },
+    {
+      "elapsed_s": 49.383,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 12000,
+      "started": 12000,
+      "accepted": 11999,
+      "rejected": 1,
+      "failed": 0,
+      "active": 11999,
+      "closed_early": 0,
+      "bytes": 424334467,
+      "responses": {
+        "ICY 200 OK": 11999,
+        "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 1
+      }
+    }
+  ],
+  "rejected_details": [
+    {
+      "index": 11999,
+      "attempts": 10,
+      "response": "IncompleteReadError: 0 bytes read on a total of undefined expected bytes"
+    }
+  ],
+  "error_details": []
+}

@@ -1,0 +1,20 @@
+2026-11-29T05:45:42Z
+{"level":"warn","ts":"2026-11-29T13:45:42.275937+0800","caller":"flags/flag.go:94","msg":"unrecognized environment variable","environment-variable":"ETCDCTL_API=3"}
+https://139.199.14.2:2379 is healthy: successfully committed proposal: took = 19.860404ms
+https://101.33.212.76:2379 is healthy: successfully committed proposal: took = 21.290293ms
+https://134.175.139.223:2379 is healthy: successfully committed proposal: took = 26.332958ms
+# HELP rcaster_ready Node readiness.
+# TYPE rcaster_ready gauge
+rcaster_ready 1
+# HELP rcaster_active_sources Local ACTIVE sources.
+# TYPE rcaster_active_sources gauge
+rcaster_active_sources 1
+# HELP rcaster_subscribers Local subscribers.
+# TYPE rcaster_subscribers gauge
+rcaster_subscribers 0
+# HELP rcaster_connections Active listener connections.
+# TYPE rcaster_connections gauge
+rcaster_connections 1
+# HELP rcaster_sessions Cluster sessions visible to this Caster.
+# TYPE rcaster_sessions gauge
+rcaster_sessions 1

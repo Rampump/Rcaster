@@ -1,0 +1,17 @@
+{
+  "finished": true,
+  "serial": {
+    "port": "COM3",
+    "baud": 460800
+  },
+  "total_serial_bytes": 384448,
+  "targets": [
+    {
+      "name": "core-a",
+      "endpoint": "101.33.212.76:2101/MPCOREA",
+      "connected": false,
+      "bytes_sent": 369965,
+      "last_error": ""
+    }
+  ]
+}

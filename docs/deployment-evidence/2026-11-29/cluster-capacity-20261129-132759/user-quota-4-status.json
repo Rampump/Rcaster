@@ -1,0 +1,15 @@
+{
+  "elapsed_s": 5.502,
+  "endpoint": "101.33.212.76:2101/MPCOREA",
+  "target_connections": 4,
+  "started": 4,
+  "accepted": 0,
+  "rejected": 4,
+  "failed": 0,
+  "active": 0,
+  "closed_early": 0,
+  "bytes": 0,
+  "responses": {
+    "IncompleteReadError: 0 bytes read on a total of undefined expected bytes": 4
+  }
+}

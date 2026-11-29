@@ -1,0 +1,37 @@
+{
+  "captured_at": "2026-11-29T13:28:19.2355225+08:00",
+  "linux": [
+    {
+      "name": "core-a",
+      "address": "101.33.212.76",
+      "captured_at": "2026-11-29T13:28:12.4741234+08:00",
+      "output": "VM-0-9-debian\n2026-11-29T05:28:12Z\nactive\nactive\nactive\nactive\nactive\n 13:28:12 up 6 days,  9:11,  1 user,  load average: 0.06, 0.09, 0.08\n               total        used        free      shared  buff/cache   available\nMem:            1973        1031         227         548        1443         941\n2034900  0.4 62508    09:12:22 /opt/rcaster/rcaster serve --config /etc/rcaster/caster.json\nntrip_est=0\nrelay_est=0\n# HELP rcaster_up Process liveness.\n# TYPE rcaster_up gauge\nrcaster_up 1\n# HELP rcaster_ready Node readiness.\n# TYPE rcaster_ready gauge\nrcaster_ready 0\n# HELP rcaster_cluster_dependency_healthy Cluster control-plane dependency health.\n# TYPE rcaster_cluster_dependency_healthy gauge\n# HELP rcaster_active_sources Local ACTIVE sources.\n# TYPE rcaster_active_sources gauge\nrcaster_active_sources 0\n# HELP rcaster_subscribers Local subscribers.\n# TYPE rcaster_subscribers gauge\nrcaster_subscribers 0\n# HELP rcaster_connections Active listener connections.\n# TYPE rcaster_connections gauge\nrcaster_connections 0\n# HELP rcaster_tls_certificate_expires_seconds Seconds until listener TLS certificate expiry.\n# TYPE rcaster_tls_certificate_expires_seconds gauge\n# HELP rcaster_sessions Cluster sessions visible to this Caster.\n# TYPE rcaster_sessions gauge\nrcaster_sessions 0\n# HELP rcaster_relays Active shared upstream relays.\n# TYPE rcaster_relays gauge\nrcaster_relays 0\n# HELP rcaster_config_generation Active config generation.\n# TYPE rcaster_config_generation gauge\n# HELP rcaster_source_packets_total Source packets forwarded.\n# TYPE rcaster_source_packets_total counter\nrcaster_source_packets_total 0"
+    },
+    {
+      "name": "core-b",
+      "address": "139.199.14.2",
+      "captured_at": "2026-11-29T13:28:14.0518265+08:00",
+      "output": "VM-4-4-debian\n2026-11-29T05:28:13Z\nactive\nactive\nactive\nactive\nactive\n 13:28:13 up 6 days,  9:11,  1 user,  load average: 0.03, 0.10, 0.08\n               total        used        free      shared  buff/cache   available\nMem:            1973        1402          98         965        1595         570\n2022740  0.5 45448    09:13:06 /opt/rcaster/rcaster serve --config /etc/rcaster/caster.json\nntrip_est=0\nrelay_est=0\n# HELP rcaster_up Process liveness.\n# TYPE rcaster_up gauge\nrcaster_up 1\n# HELP rcaster_ready Node readiness.\n# TYPE rcaster_ready gauge\nrcaster_ready 0\n# HELP rcaster_cluster_dependency_healthy Cluster control-plane dependency health.\n# TYPE rcaster_cluster_dependency_healthy gauge\n# HELP rcaster_active_sources Local ACTIVE sources.\n# TYPE rcaster_active_sources gauge\nrcaster_active_sources 0\n# HELP rcaster_subscribers Local subscribers.\n# TYPE rcaster_subscribers gauge\nrcaster_subscribers 0\n# HELP rcaster_connections Active listener connections.\n# TYPE rcaster_connections gauge\nrcaster_connections 0\n# HELP rcaster_tls_certificate_expires_seconds Seconds until listener TLS certificate expiry.\n# TYPE rcaster_tls_certificate_expires_seconds gauge\n# HELP rcaster_sessions Cluster sessions visible to this Caster.\n# TYPE rcaster_sessions gauge\nrcaster_sessions 0\n# HELP rcaster_relays Active shared upstream relays.\n# TYPE rcaster_relays gauge\nrcaster_relays 0\n# HELP rcaster_config_generation Active config generation.\n# TYPE rcaster_config_generation gauge\n# HELP rcaster_source_packets_total Source packets forwarded.\n# TYPE rcaster_source_packets_total counter\nrcaster_source_packets_total 0"
+    },
+    {
+      "name": "core-c",
+      "address": "134.175.139.223",
+      "captured_at": "2026-11-29T13:28:15.6418831+08:00",
+      "output": "VM-24-4-debian\n2026-11-29T05:28:15Z\nactive\nactive\nactive\nactive\nactive\n 13:28:15 up 6 days,  9:11,  1 user,  load average: 0.04, 0.08, 0.02\n               total        used        free      shared  buff/cache   available\nMem:            1941        1083         180         591        1452         858\n2132113  0.4 62548    09:13:08 /opt/rcaster/rcaster serve --config /etc/rcaster/caster.json\nntrip_est=0\nrelay_est=0\n# HELP rcaster_up Process liveness.\n# TYPE rcaster_up gauge\nrcaster_up 1\n# HELP rcaster_ready Node readiness.\n# TYPE rcaster_ready gauge\nrcaster_ready 0\n# HELP rcaster_cluster_dependency_healthy Cluster control-plane dependency health.\n# TYPE rcaster_cluster_dependency_healthy gauge\n# HELP rcaster_active_sources Local ACTIVE sources.\n# TYPE rcaster_active_sources gauge\nrcaster_active_sources 0\n# HELP rcaster_subscribers Local subscribers.\n# TYPE rcaster_subscribers gauge\nrcaster_subscribers 0\n# HELP rcaster_connections Active listener connections.\n# TYPE rcaster_connections gauge\nrcaster_connections 0\n# HELP rcaster_tls_certificate_expires_seconds Seconds until listener TLS certificate expiry.\n# TYPE rcaster_tls_certificate_expires_seconds gauge\n# HELP rcaster_sessions Cluster sessions visible to this Caster.\n# TYPE rcaster_sessions gauge\nrcaster_sessions 0\n# HELP rcaster_relays Active shared upstream relays.\n# TYPE rcaster_relays gauge\nrcaster_relays 0\n# HELP rcaster_config_generation Active config generation.\n# TYPE rcaster_config_generation gauge\n# HELP rcaster_source_packets_total Source packets forwarded.\n# TYPE rcaster_source_packets_total counter\nrcaster_source_packets_total 0"
+    },
+    {
+      "name": "edge-01",
+      "address": "43.142.126.162",
+      "captured_at": "2026-11-29T13:28:17.2975065+08:00",
+      "output": "VM-0-16-debian\n2026-11-29T05:28:17Z\ninactive\nactive\ninactive\nactive\nactive\n 13:28:17 up 29 days, 23:35,  0 user,  load average: 0.04, 0.01, 0.00\n               total        used        free      shared  buff/cache   available\nMem:             960         422         112           1         599         537\n2172505  0.4 38420    09:13:08 /opt/rcaster/rcaster serve --config /etc/rcaster/caster.json\nntrip_est=0\nrelay_est=0\nready\n# HELP rcaster_up Process liveness.\n# TYPE rcaster_up gauge\nrcaster_up 1\n# HELP rcaster_ready Node readiness.\n# TYPE rcaster_ready gauge\nrcaster_ready 1\n# HELP rcaster_cluster_dependency_healthy Cluster control-plane dependency health.\n# TYPE rcaster_cluster_dependency_healthy gauge\n# HELP rcaster_active_sources Local ACTIVE sources.\n# TYPE rcaster_active_sources gauge\nrcaster_active_sources 0\n# HELP rcaster_subscribers Local subscribers.\n# TYPE rcaster_subscribers gauge\nrcaster_subscribers 0\n# HELP rcaster_connections Active listener connections.\n# TYPE rcaster_connections gauge\nrcaster_connections 0\n# HELP rcaster_tls_certificate_expires_seconds Seconds until listener TLS certificate expiry.\n# TYPE rcaster_tls_certificate_expires_seconds gauge\n# HELP rcaster_sessions Cluster sessions visible to this Caster.\n# TYPE rcaster_sessions gauge\nrcaster_sessions 0\n# HELP rcaster_relays Active shared upstream relays.\n# TYPE rcaster_relays gauge\nrcaster_relays 0\n# HELP rcaster_config_generation Active config generation.\n# TYPE rcaster_config_generation gauge\n# HELP rcaster_source_packets_total Source packets forwarded.\n# TYPE rcaster_source_packets_total counter\nrcaster_source_packets_total 0"
+    }
+  ],
+  "windows": {
+    "name": "edge-win",
+    "captured_at": "2026-11-29T13:28:17.3415010+08:00",
+    "running": false,
+    "working_set_mb": null,
+    "cpu_seconds": null,
+    "listeners": null
+  }
+}

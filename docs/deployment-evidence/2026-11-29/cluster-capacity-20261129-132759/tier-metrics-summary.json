@@ -1,0 +1,32 @@
+{
+  "core-a-rcaster-12000b.jsonl": {
+    "loaded_samples": 71,
+    "peak_subscribers": 11999.0,
+    "peak_connections": 12000.0,
+    "cpu_percent_max": 24.29,
+    "rss_kb_max": 334944.0,
+    "mem_available_kb_min": 437560.0,
+    "load1_max": 0.54,
+    "ready_false_loaded": 1
+  },
+  "core-a-rcaster-15000b.jsonl": {
+    "loaded_samples": 83,
+    "peak_subscribers": 15000.0,
+    "peak_connections": 15001.0,
+    "cpu_percent_max": 35.6,
+    "rss_kb_max": 404016.0,
+    "mem_available_kb_min": 324308.0,
+    "load1_max": 2.74,
+    "ready_false_loaded": 0
+  },
+  "core-a-rcaster-18000.jsonl": {
+    "loaded_samples": 61,
+    "peak_subscribers": 18000.0,
+    "peak_connections": 18001.0,
+    "cpu_percent_max": 40.61,
+    "rss_kb_max": 469712.0,
+    "mem_available_kb_min": 206608.0,
+    "load1_max": 2.56,
+    "ready_false_loaded": 0
+  }
+}

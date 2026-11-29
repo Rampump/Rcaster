@@ -1,0 +1,282 @@
+{
+  "pass": true,
+  "preflight": {
+    "ok": true,
+    "attempts": 1,
+    "response": "ICY 200 OK"
+  },
+  "final": {
+    "elapsed_s": 36.514,
+    "endpoint": "127.0.0.1:2101/MPCOREA",
+    "target_connections": 4000,
+    "started": 4000,
+    "accepted": 4000,
+    "rejected": 0,
+    "failed": 0,
+    "active": 0,
+    "closed_early": 0,
+    "bytes": 64987722,
+    "responses": {
+      "ICY 200 OK": 4000
+    }
+  },
+  "expected_accepted_min": 4000,
+  "snapshots": [
+    {
+      "elapsed_s": 1.011,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 3.013,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 5.015,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 7.018,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 9.019,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 11.022,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 13.025,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 15.027,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 0,
+      "accepted": 0,
+      "rejected": 0,
+      "failed": 0,
+      "active": 0,
+      "closed_early": 0,
+      "bytes": 0,
+      "responses": {}
+    },
+    {
+      "elapsed_s": 17.533,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 2221,
+      "accepted": 2221,
+      "rejected": 0,
+      "failed": 0,
+      "active": 2221,
+      "closed_early": 0,
+      "bytes": 1740944,
+      "responses": {
+        "ICY 200 OK": 2221
+      }
+    },
+    {
+      "elapsed_s": 19.543,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 7527072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 21.546,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 14271072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 23.548,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 21047072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 25.55,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 27855072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 27.552,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 34651072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 29.555,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 41451072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 31.558,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 48231072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 33.56,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 54975072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    },
+    {
+      "elapsed_s": 35.562,
+      "endpoint": "127.0.0.1:2101/MPCOREA",
+      "target_connections": 4000,
+      "started": 4000,
+      "accepted": 4000,
+      "rejected": 0,
+      "failed": 0,
+      "active": 4000,
+      "closed_early": 0,
+      "bytes": 61719072,
+      "responses": {
+        "ICY 200 OK": 4000
+      }
+    }
+  ],
+  "rejected_details": [],
+  "error_details": []
+}

@@ -1,0 +1,13 @@
+ready=200
+rcaster_active_sources 0
+rcaster_subscribers 0
+rcaster_connections 0
+rcaster_sessions 0
+rcaster_config_generation 8
+MemoryCurrent=26263552
+TasksCurrent=5
+{
+  "max_connections": null,
+  "max_subscribers": null,
+  "max_subscribers_per_source": null
+}
