@@ -6,7 +6,7 @@
 
 面向中小型地区的 RTK 差分数据分发、源站治理与多节点集群部署
 
-[官方网站 2RTK.com](https://2rtk.com) ·
+[ 2RTK.com](https://2rtk.com) ·
 [快速开始](#快速开始) ·
 [系统架构](#系统架构) ·
 [部署文档](docs/runbooks/rcaster.md)
@@ -26,13 +26,11 @@ RTCM、BINEX、CMR 和 NMEA 数据，并将差分改正数据低延迟地转发�
 提供源站准入、用户和 IP 配额、跨节点配额协调、源站 fencing、NEAR 虚拟源、
 跨节点 Relay、管理门户、公网地图、统一节点 PKI、审计和签名滚动升级。
 
-**产品品牌：** [2RTK.com](https://2rtk.com) <br>
-**软件名称：** Rcaster <br>
-**主要场景：** 中小型地区的 RTK 网络、区域 Caster 服务、多节点边缘部署
+**主要场景：** 大中型地区的 RTK物理 网络、区域 Caster 服务、多节点边缘部署
 
-## 为什么是 Rcaster
+## Rcaster
 
-| 需求 | Rcaster 的做法 |
+| | Rcaster 的做法 |
 |---|---|
 | 单机快速部署 | Standalone 模式使用本地 redb，不依赖 etcd |
 | 多节点共同服务 | Cluster 模式通过 etcd 共享账户、配置、配额和源站路由 |
