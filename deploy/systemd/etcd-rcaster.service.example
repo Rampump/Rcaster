@@ -1,0 +1,44 @@
+[Unit]
+Description=etcd for RCaster production cluster
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=etcd
+Group=etcd
+ExecStart=/usr/local/bin/etcd \
+  --name __CASTER_ID__ \
+  --data-dir /var/lib/etcd \
+  --listen-client-urls https://0.0.0.0:2379 \
+  --advertise-client-urls https://__PUBLIC_IP__:2379 \
+  --listen-peer-urls https://0.0.0.0:2380 \
+  --initial-advertise-peer-urls https://__PUBLIC_IP__:2380 \
+  --initial-cluster __INITIAL_CLUSTER__ \
+  --initial-cluster-state new \
+  --initial-cluster-token rcaster-production \
+  --cert-file=%d/node.crt \
+  --key-file=%d/node.key \
+  --trusted-ca-file=%d/trust-bundle.pem \
+  --client-cert-auth \
+  --peer-cert-file=%d/node.crt \
+  --peer-key-file=%d/node.key \
+  --peer-trusted-ca-file=%d/trust-bundle.pem \
+  --peer-client-cert-auth \
+  --auto-compaction-mode=periodic \
+  --auto-compaction-retention=1h
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+LoadCredential=node.crt:/var/lib/rcaster/pki/node/CURRENT/node.crt
+LoadCredential=node.key:/var/lib/rcaster/pki/node/CURRENT/node.key
+LoadCredential=trust-bundle.pem:/var/lib/rcaster/pki/trust/trust-bundle.pem
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/etcd
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=RCaster production packet filter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=-/usr/sbin/nft delete table inet rcaster
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/rcaster.nft
+ExecStop=-/usr/sbin/nft delete table inet rcaster
+
+[Install]
+WantedBy=multi-user.target

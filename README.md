@@ -9,7 +9,7 @@
 [ 2RTK.com](https://2rtk.com) ·
 [快速开始](#快速开始) ·
 [系统架构](#系统架构) ·
-[部署文档](docs/runbooks/rcaster.md)
+[生产部署](docs/rcaster-production-deployment.md)
 
 <sub>Product brand: 2RTK.com · Software: Rcaster</sub>
 
@@ -26,7 +26,7 @@ RTCM、BINEX、CMR 和 NMEA 数据，并将差分改正数据低延迟地转发�
 提供源站准入、用户和 IP 配额、跨节点配额协调、源站 fencing、NEAR 虚拟源、
 跨节点 Relay、管理门户、公网地图、统一节点 PKI、审计和签名滚动升级。
 
-**主要场景：** 大中型地区的 RTK物理 网络、区域 Caster 服务、多节点边缘部署
+**主要场景：** 中小型地区的 RTK 物理网络、区域 Caster 服务、多节点边缘部署
 
 ## Rcaster
 
@@ -193,7 +193,9 @@ RTKLIB_SOURCE_DIR=/path/to/RTKLIB \
 5. 启动 edge 节点，通过 Enrollment 审批后加入集群。
 6. 验证源站 claim、跨节点 Relay、配额、证书续期和告警。
 
-完整操作步骤见 [Rcaster 运维与部署手册](docs/runbooks/rcaster.md)。
+完整的当前生产拓扑、端口、etcd mTLS、统一 PKI、Nginx 和 edge 入群步骤见
+[Rcaster 生产部署基线](docs/rcaster-production-deployment.md)。故障处置步骤见
+[Rcaster 运维手册](docs/runbooks/rcaster.md)。
 
 ## 构建与测试
 
@@ -244,6 +246,10 @@ Rcaster 已覆盖核心协议、并发准入、故障恢复、集群 fencing、W
 并完成 72 小时数据面 soak。生产上线前仍应在目标网络、DNS/LB、真实接收机和
 目标集群上完成部署验收，不应直接使用仓库中的示例凭据或测试证书。
 
+在 2 vCPU / 2 GiB core 上使用真实 RTCM 数据验证到 18,000 个同时在线订阅者；
+生产保守基线为单节点 10,000 订阅者。容量和故障恢复记录见
+[2026-11-29 集群测试](docs/deployment-evidence/2026-11-29/README.md)。
+
 已知边界：
 
 - TCP/TLS 连接不会在节点故障时无缝迁移，NTRIP 客户端需要重连。
@@ -254,7 +260,10 @@ Rcaster 已覆盖核心协议、并发准入、故障恢复、集群 fencing、W
 
 ## 文档
 
-- [运维与部署手册](docs/runbooks/rcaster.md)
+- [生产部署基线](docs/rcaster-production-deployment.md)
+- [生产端口与防火墙](docs/rcaster-production-port-plan.md)
+- [V3 PKI 验收清单](docs/rcaster-v3-pki-acceptance-checklist.md)
+- [运维与故障处置手册](docs/runbooks/rcaster.md)
 - [NTRIP 兼容性矩阵](docs/runbooks/ntrip-compatibility-matrix.md)
 - [公网地图瓦片配置](docs/runbooks/public-map-tiles.md)
 - [Web E2E 测试说明](tools/web-e2e/README.md)

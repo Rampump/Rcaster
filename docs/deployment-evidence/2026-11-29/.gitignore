@@ -1,0 +1,17 @@
+# Publish only reviewed evidence from this test run.
+*
+
+!README.md
+!.gitignore
+!account-sync-result.json
+
+!02-core-a-user-created.png
+!16-admin-responsive-1100.png
+!22-live-final.png
+
+!cluster-capacity-20261129-132759/
+!cluster-capacity-20261129-132759/SUMMARY.md
+!cluster-capacity-20261129-132759/subscriber-*.json
+!cluster-capacity-20261129-132759/tier-metrics-summary.json
+!cluster-capacity-20261129-132759/tcp-connection-capacity.json
+!cluster-capacity-20261129-132759/serial-probe.json

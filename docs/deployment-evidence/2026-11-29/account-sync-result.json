@@ -1,0 +1,168 @@
+{
+  "pass": true,
+  "nodes": [
+    {
+      "name": "core-a",
+      "url": "http://127.0.0.1:15758/admin/",
+      "username": "uacore",
+      "user_password": "NodeA20261129",
+      "mountpoint": "MPCOREA",
+      "upload_password": "UploadA20261129"
+    },
+    {
+      "name": "core-b",
+      "url": "http://127.0.0.1:25758/admin/",
+      "username": "ubcore",
+      "user_password": "NodeB20261129",
+      "mountpoint": "MPCOREB",
+      "upload_password": "UploadB20261129"
+    },
+    {
+      "name": "core-c",
+      "url": "http://127.0.0.1:35758/admin/",
+      "username": "uccore",
+      "user_password": "NodeC20261129",
+      "mountpoint": "MPCOREC",
+      "upload_password": "UploadC20261129"
+    },
+    {
+      "name": "edge-01",
+      "url": "http://127.0.0.1:45758/admin/",
+      "username": "uedge01",
+      "user_password": "NodeD20261129",
+      "mountpoint": "MPEDGE01",
+      "upload_password": "UploadD20261129"
+    },
+    {
+      "name": "edge-win",
+      "url": "http://127.0.0.1:5758/admin/",
+      "username": "uwin01",
+      "user_password": "NodeE20261129",
+      "mountpoint": "MPEDGEWIN",
+      "upload_password": "UploadE20261129"
+    }
+  ],
+  "evidence": [
+    {
+      "step": "准备从 core-a 创建用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\01-core-a-user-ready.png"
+    },
+    {
+      "step": "从 core-a 创建用户 uacore",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\02-core-a-user-created.png"
+    },
+    {
+      "step": "挂载点 MPCOREA 已存在，保留跨节点同步证据",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\04-core-a-mount-existing.png"
+    },
+    {
+      "step": "准备从 core-b 创建用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\01-core-b-user-ready.png"
+    },
+    {
+      "step": "从 core-b 创建用户 ubcore",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\02-core-b-user-created.png"
+    },
+    {
+      "step": "准备从 core-b 创建挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\03-core-b-mount-ready.png"
+    },
+    {
+      "step": "从 core-b 创建挂载点 MPCOREB，所有者 ubcore",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\04-core-b-mount-created.png"
+    },
+    {
+      "step": "准备从 core-c 创建用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\01-core-c-user-ready.png"
+    },
+    {
+      "step": "从 core-c 创建用户 uccore",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\02-core-c-user-created.png"
+    },
+    {
+      "step": "准备从 core-c 创建挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\03-core-c-mount-ready.png"
+    },
+    {
+      "step": "从 core-c 创建挂载点 MPCOREC，所有者 uccore",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\04-core-c-mount-created.png"
+    },
+    {
+      "step": "准备从 edge-01 创建用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\01-edge-01-user-ready.png"
+    },
+    {
+      "step": "从 edge-01 创建用户 uedge01",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\02-edge-01-user-created.png"
+    },
+    {
+      "step": "准备从 edge-01 创建挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\03-edge-01-mount-ready.png"
+    },
+    {
+      "step": "从 edge-01 创建挂载点 MPEDGE01，所有者 uedge01",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\04-edge-01-mount-created.png"
+    },
+    {
+      "step": "准备从 edge-win 创建用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\01-edge-win-user-ready.png"
+    },
+    {
+      "step": "从 edge-win 创建用户 uwin01",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\02-edge-win-user-created.png"
+    },
+    {
+      "step": "准备从 edge-win 创建挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\03-edge-win-mount-ready.png"
+    },
+    {
+      "step": "从 edge-win 创建挂载点 MPEDGEWIN，所有者 uwin01",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\04-edge-win-mount-created.png"
+    },
+    {
+      "step": "core-a 用户列表已同步全部节点创建的用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\05-core-a-users-synced.png"
+    },
+    {
+      "step": "core-a 挂载点列表已同步全部节点创建的挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\06-core-a-mounts-synced.png"
+    },
+    {
+      "step": "core-b 用户列表已同步全部节点创建的用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\05-core-b-users-synced.png"
+    },
+    {
+      "step": "core-b 挂载点列表已同步全部节点创建的挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\06-core-b-mounts-synced.png"
+    },
+    {
+      "step": "core-c 用户列表已同步全部节点创建的用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\05-core-c-users-synced.png"
+    },
+    {
+      "step": "core-c 挂载点列表已同步全部节点创建的挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\06-core-c-mounts-synced.png"
+    },
+    {
+      "step": "edge-01 用户列表已同步全部节点创建的用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\05-edge-01-users-synced.png"
+    },
+    {
+      "step": "edge-01 挂载点列表已同步全部节点创建的挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\06-edge-01-mounts-synced.png"
+    },
+    {
+      "step": "edge-win 用户列表已同步全部节点创建的用户",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\05-edge-win-users-synced.png"
+    },
+    {
+      "step": "edge-win 挂载点列表已同步全部节点创建的挂载点",
+      "screenshot": "E:\\GitHub\\Rcaster\\docs\\deployment-evidence\\2026-11-29\\06-edge-win-mounts-synced.png"
+    }
+  ],
+  "console_errors": [
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+  ],
+  "finished_at": "2026-11-28T19:29:39.606140+00:00"
+}

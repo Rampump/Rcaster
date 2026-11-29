@@ -38,12 +38,23 @@ affected mountpoint.
 
 ## RCasterTlsCertificateExpiring
 
-1. Identify the listener certificate from node configuration.
-2. Deploy a renewed certificate and private key through the normal atomic file
-   update.
-3. Wait for the reload interval and verify
-   `rcaster_tls_certificate_expires_seconds` increases.
-4. Confirm new TLS connections succeed. Existing sessions are not rewritten.
+1. Identify whether the expiring material is the V3 internal node certificate,
+   a public NTRIP/Public HTTPS certificate, or an OCSP material.
+2. For an internal node certificate, run
+   `rcaster pki status --config /etc/rcaster/caster.json`.
+3. Verify the Renewal URL, current certificate validity, trust bundle and
+   `service-token` permissions.
+4. Let the six-hour renewal scheduler run, or execute
+   `rcaster pki renew --config /etc/rcaster/caster.json --force`.
+5. Verify `CURRENT` points to a complete new version and the TLS reload
+   interval has passed. Do not manually mix files from two versions.
+6. External etcd does not hot-reload credentials. For an ordinary leaf renewal
+   under an unchanged CA trust boundary, perform an approved one-at-a-time etcd
+   restart while at least two members stay healthy.
+7. For a public NTRIP/Public HTTPS certificate, import a public-CA chain through
+   Admin HTTPS or `rcaster pki ntrip import`; do not use a self-signed or
+   internal-CA certificate.
+8. Confirm new TLS connections succeed and the expiry metric increases.
 
 ## RCasterClockNotSynchronized
 
@@ -167,33 +178,126 @@ affected mountpoint.
 
 ## Admin Dashboard Access
 
-All four deployment nodes bind the administrative HTTPS listener to
-`127.0.0.1:5758`. Do not expose that port publicly. Use an SSH tunnel from the
-operator workstation:
+V3 Admin supports both HTTP and HTTPS. Administrator login uses only a username
+and password; a browser client certificate is not required.
+
+- `admin_plain_bind`: Admin HTTP, for example `127.0.0.1:5758`.
+- `admin_bind`: Admin HTTPS, for example `127.0.0.1:5759`.
+
+For a local-only listener, use an SSH tunnel from the operator workstation:
 
 ```bash
 ssh -N -L 15758:127.0.0.1:5758 root@NODE_ADDRESS
 ```
 
-Open `https://127.0.0.1:15758/admin/` with a client certificate trusted by
-`/etc/rcaster/pki/ca.crt`, then sign in with an enabled administrator account.
+Open `http://127.0.0.1:15758/admin/` and sign in with an enabled administrator
+account. If HTTPS is enabled, tunnel the TLS port and access the configured
+hostname whose DNS name or IP is present in the node certificate SAN. Trust the
+V3 Root CA on the operator workstation if the browser must suppress the private
+CA warning.
+
 The service token can be used for read-only status checks from the node:
 
 ```bash
-cfg=/etc/rcaster/caster.json
-pki=/etc/rcaster/pki
-token=$(jq -r '.cluster.coordinator_tls.service_token' "$cfg")
-curl --cacert "$pki/ca.crt" \
-  --cert "$pki/node.crt" \
-  --key "$pki/node.key" \
+pki=/var/lib/rcaster/pki
+token=$(tr -d '\n' < "$pki/service-token")
+curl \
   -H "Authorization: Bearer $token" \
-  https://127.0.0.1:5758/admin/v1/cluster/status
+  http://127.0.0.1:5758/admin/v1/cluster/status
 ```
 
 `local_active_sources` is the count held by this node. `cluster_active_sources`
 is the de-duplicated source count visible across the cluster. Service-token
 access is read-only for token management: `/admin/v1/auth/csrf` and
 `/admin/v1/api-tokens` intentionally return 403.
+
+## V3 Enrollment Approval
+
+1. Open the Admin dashboard from any core or edge node.
+2. Check `PKI enrollment` for a pending request.
+3. Verify the requested `caster_id`, role, hostname/IP SANs, CSR public-key
+   fingerprint and source address against the change record.
+4. Approve or reject the request. Rejection requires a reason.
+5. The Active Issuer signs an approved request. The edge must present its
+   activation secret to retrieve and activate the certificate.
+6. Confirm the edge transitions to active and can connect to etcd,
+   Coordinator and Relay. A pending or rejected node must not produce data.
+7. Never copy another node's private key or certificate to the edge as a
+   shortcut.
+
+## V3 Certificate Revocation
+
+1. Confirm the exact caster ID and serial/fingerprint before acting.
+2. Revoke the node from Admin.
+3. Verify the etcd revocation record and signed CRL are present.
+4. Wait for `/var/lib/rcaster/pki/crl/client.crl` to converge on the affected
+   nodes.
+5. Test a new Renewal and Relay connection with the revoked certificate; both
+   must fail.
+6. Record that existing Relay/data-plane sessions are not guaranteed to be
+   closed immediately. Explicitly disconnect the node's workload when an
+   immediate outage is required.
+7. Remove the node from DNS/LB routing and archive the audit record.
+
+## V3 Issuing CA Rotation
+
+1. Confirm Root CA offline media and the three core Issuing CA key backups are
+   available.
+2. In Admin, start `prepare` for the next generation.
+3. On the offline Root machine, run
+   `rcaster pki offline sign-issuing` and return only the public certificate and
+   chain to the online environment.
+4. Import the public certificate through Admin and verify the fingerprint and
+   generation.
+5. Distribute the new Issuing CA private key by approved encrypted offline
+   media to every core; never upload it through the web UI or etcd.
+6. Run `rcaster pki rotation install` on each core.
+7. Publish a trust bundle containing old and new CA material and verify all
+   nodes accept both. The Active Issuer must publish a CRL bundle signed by
+   every currently trusted Issuing CA, not only the new CA.
+8. Activate the new generation, then enter drain.
+9. Run `rcaster pki renew --force` per node and verify each node has a
+   certificate from the new generation.
+10. If etcd reuses the node certificate, take a maintenance window and stop all
+    three etcd members together. Start all three with the overlap trust bundle
+    and new node certificates, then verify a three-member quorum.
+11. Switch all three etcd members to the final trust bundle. Stop and start all
+    three together again, then verify quorum under final trust.
+12. Restart Coordinator because it loads its node certificate at process
+    startup. Restart every RCaster process and verify live/ready.
+13. Finalize only after all nodes have re-signed and no connection depends on
+    the old Issuing CA. Run `pki status` on every node and confirm the active
+    Issuer generation, CRL issuer and Relay paths.
+14. Remove old Issuing CA certificates and keys after the overlap window is
+    closed. Retain the Root CA certificate and offline Root CA private key.
+15. Record every generation, fingerprint, operator and rollback decision in the
+    audit report.
+
+A one-at-a-time etcd restart must not be used to cross the final CA trust
+boundary. An old-trust member will reject a new-CA peer, while a final-trust
+member will reject an old-CA peer. The full-quorum maintenance restart above is
+the tested procedure when etcd and RCaster share the node certificate.
+
+## V3 NTRIP TLS Import
+
+1. Obtain a certificate chain from a public CA that covers every NTRIP client's
+   actual DNS name or IP.
+2. Import it through Admin HTTPS or:
+
+   ```bash
+   rcaster pki ntrip import \
+     --certificate fullchain.pem \
+     --private-key private-key.pem \
+     --expected-name caster.example.com \
+     --certificate-out /var/lib/rcaster/pki/public/fullchain.pem \
+     --private-key-out /var/lib/rcaster/pki/public/private-key.pem
+   ```
+
+3. Confirm the certificate and key match, the chain is public, the SAN covers
+   the expected names and the certificate is not expired.
+4. Wait for the existing TLS reload polling interval and verify a real receiver
+   completes the handshake.
+5. A failed import must leave the previous public certificate usable.
 
 ## Cross-Node Relay Soak
 
@@ -211,8 +315,13 @@ and relay listener are healthy on at least two nodes.
      --endpoints caster-a:2102,caster-b:2102,caster-c:2102,caster-d:2102 \
      --sources 10 --subscribers 50 --duration-s 60 --rate-kib 1 \
      --mount-prefix SOAK --username soak-user --password secret \
-     --ca-certificate /etc/rcaster/pki/ca.crt
+     --ca-certificate /etc/ssl/certs/ca-certificates.crt
    ```
+
+   The example assumes NTRIP TLS uses a public-CA certificate. If the client
+   implementation uses a different public trust store, point
+   `--ca-certificate` at that bundle. Do not use the V3 internal CA for NTRIP
+   TLS.
 
 4. Confirm:
 

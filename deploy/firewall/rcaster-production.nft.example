@@ -1,0 +1,25 @@
+table inet rcaster {
+    set cluster_nodes {
+        type ipv4_addr
+        elements = { __CLUSTER_IPS__ }
+    }
+
+    set core_nodes {
+        type ipv4_addr
+        elements = { __CORE_IPS__ }
+    }
+
+    chain input {
+        type filter hook input priority -100; policy accept;
+
+        ct state established,related accept
+        iifname "lo" accept
+        tcp dport 22 accept
+        tcp dport { 443, 2101 } accept
+
+        ip saddr @cluster_nodes tcp dport { 2379, 5757, 12102, 7444 } accept
+        ip saddr @core_nodes tcp dport 2380 accept
+
+        tcp dport { 2379, 2380, 5757, 7443, 7444, 5758, 8443, 9100, 12102 } drop
+    }
+}

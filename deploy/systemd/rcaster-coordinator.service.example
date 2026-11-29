@@ -1,0 +1,23 @@
+[Unit]
+Description=RCaster Coordinator (mTLS, etcd lease failover)
+After=network-online.target etcd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rcaster
+Group=rcaster
+ExecStart=/usr/local/libexec/rcaster-coordinator-start __PUBLIC_IP__
+Restart=always
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/rcaster
+ReadWritePaths=/var/lib/rcaster
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
