@@ -20,6 +20,17 @@ servers are not contacted.
 python3 tools/web-e2e/run_browser_e2e.py
 ```
 
+The focused portal feature gate can run against a live local RCaster page:
+
+```bash
+python3 tools/web-e2e/run_portal_features_e2e.py http://127.0.0.1:8443/#/map
+```
+
+It verifies Chinese/English switching, OSM/AMap selection, exact CRTK STR
+marker totals in both coordinate systems, real tile loading, and persisted
+preferences. Use `RCASTER_STR_SNAPSHOT=/path/to/snapshot.json` to run it with a
+fresh public STR snapshot.
+
 Results are written to `tools/web-e2e/runs/<timestamp>/result.json`.
 
 Both modes exercise administrator login, user create/update/disable/delete with
@@ -27,7 +38,7 @@ NTRIP and Web permissions, mountpoint create/update/disable/delete with
 coordinates, coverage, STR metadata and source expectations, blacklist
 create/update/delete, API token create/list/revoke, administrator logout,
 source filtering, health, history, maintenance enable/disable, public directory
-rendering, map auto-fit, public login, one-time ticket consumption, and the
+rendering, global map overview behavior, public login, one-time ticket consumption, and the
 monitor WebSocket. Both modes also list and disconnect a real NTRIP client
 session and disconnect a live source. The clustered mode additionally applies
 configuration with generation advancement and previews/completes a batch
@@ -61,6 +72,6 @@ The public map test also injects the 1,301-station CRTK.NET snapshot into the
 production map JavaScript, verifies low-zoom cluster totals, and compares 15
 individual marker pixel positions against an independent WGS-84/Web-Mercator
 calculation. Standalone loads real OpenStreetMap WGS-84 XYZ tiles; clustered
-loads real GCJ-02 AMap satellite tiles and captures a Shanghai zoom-12 view.
+loads real GCJ-02 AMap road-map tiles and captures a Shanghai zoom-12 view.
 Every screenshot waits for all visible tile images to decode at 256×256.
 See `MAP_REPORT.md`.

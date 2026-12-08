@@ -1,8 +1,12 @@
 /target
 .env
+.workbuddy/
+.tools/
+str2str.trace
 /rcaster-src*.tgz
 /rcaster-src*.tgz.sha256
 /test.etcd/
 /tools/near-e2e/runs/
 /tools/web-e2e/runs/
+/tools/windows-e2e/.runtime/
 __pycache__/

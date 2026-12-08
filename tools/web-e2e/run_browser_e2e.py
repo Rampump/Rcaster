@@ -209,6 +209,7 @@ def run_firefox_smoke(public_url: str, admin_url: str) -> dict:
     try:
         wait = WebDriverWait(driver, 25)
         driver.get(public_url)
+        driver.execute_script("location.hash='#/stations'")
         wait.until(
             lambda current: "C63"
             in current.find_element("css selector", "#mounts").text
@@ -233,6 +234,7 @@ def run_firefox_smoke(public_url: str, admin_url: str) -> dict:
             lambda current: "Signed in as owner"
             in current.find_element("css selector", "#session-status").text
         )
+        driver.execute_script("location.hash='#/monitor'")
         driver.execute_script(
             "document.querySelector('#mounts button').click();"
         )
@@ -271,12 +273,19 @@ def run_firefox_smoke(public_url: str, admin_url: str) -> dict:
                 "css selector", "#data-freshness"
             ).text.startswith("Data current;")
         )
+        driver.execute_script("location.hash='#/sources'")
+        wait.until(
+            lambda current: "C63"
+            in current.find_element("css selector", "#sources").text
+        )
         driver.set_window_size(1280, 900)
         driver.save_screenshot(str(OUTPUT / "firefox-admin.png"))
         admin_state = driver.execute_script(
             "return {account:document.getElementById('account-name').textContent,"
             "sources:document.getElementById('sources').textContent,"
             "freshness:document.getElementById('data-freshness').textContent,"
+            "route:document.querySelector('#admin-nav [aria-current=\"page\"]')"
+            "?.dataset.route||'',"
             "upgradeControls:Boolean(document.getElementById('upgrade-preview')),"
             "configPreview:Boolean(document.getElementById('config-preview'))};"
         )
@@ -395,6 +404,84 @@ def browser_problems(page: Cdp) -> tuple[list[str], list[str]]:
     return console_errors, network_errors
 
 
+def navigate_admin(page: Cdp, route: str, ready: str = "true") -> None:
+    page.evaluate(f"location.hash='#/{route}'")
+    page.wait_for(
+        f"location.hash==='#/{route}'"
+        f" && !document.querySelector('.page[data-page=\"{route}\"]').hidden"
+        f" && ({ready})"
+    )
+
+
+def exercise_unified_portal(page: Cdp) -> dict:
+    page.wait_for("document.readyState==='complete' && document.getElementById('portal-sidebar')")
+    if page.evaluate("signedIn"):
+        page.evaluate("logout()")
+        page.wait_for("document.getElementById('portal-sidebar').hidden")
+    initial = page.evaluate(
+        "({sidebarHidden:document.getElementById('portal-sidebar').hidden,"
+        "loginVisible:!document.getElementById('portal-login-button').hidden,"
+        "mapVisible:!document.getElementById('portal-map-page').hidden,"
+        "adminVisible:!document.getElementById('portal-admin-nav').hidden})"
+    )
+    if (
+        not initial["sidebarHidden"]
+        or not initial["loginVisible"]
+        or not initial["mapVisible"]
+        or initial["adminVisible"]
+    ):
+        raise RuntimeError(f"portal anonymous state failed: {initial}")
+    page.evaluate(
+        "(() => {document.getElementById('username').value='owner';"
+        "document.getElementById('password').value='secret';return portalLogin();})()"
+    )
+    page.wait_for(
+        "document.getElementById('session-status').textContent.includes('owner')"
+        " && !document.getElementById('portal-sidebar').hidden"
+    )
+    user_state = page.evaluate(
+        "({role:portalRole,sidebarHidden:document.getElementById('portal-sidebar').hidden,"
+        "adminVisible:getComputedStyle(document.getElementById('portal-admin-nav')).display!=='none',"
+        "monitorVisible:getComputedStyle(document.querySelector('[data-capability=\"monitor\"]')).display!=='none',"
+        "adminLinkVisible:getComputedStyle(document.querySelector('[data-capability=\"admin\"]')).display!=='none'})"
+    )
+    if (
+        user_state["role"] != "user"
+        or user_state["sidebarHidden"]
+        or user_state["adminVisible"]
+        or user_state["adminLinkVisible"]
+        or not user_state["monitorVisible"]
+    ):
+        raise RuntimeError(f"portal user state failed: {user_state}")
+    page.evaluate("logout()")
+    page.wait_for("document.getElementById('portal-sidebar').hidden")
+    page.evaluate(
+        "(async()=>{const original=window.fetch;"
+        "window.fetch=(input,options)=>{const url=typeof input==='string'"
+        "?input:input.url;const parsed=new URL(url,location.origin);"
+        "if(parsed.pathname==='/admin/v1/auth/login'){return Promise.resolve("
+        "new Response(JSON.stringify({code:'UNAVAILABLE'}),{status:503,"
+        "headers:{'Content-Type':'application/json'}}))}"
+        "return original(input,options)};"
+        "document.getElementById('username').value='browser-admin';"
+        "document.getElementById('password').value='admin-secret';"
+        "try{return await portalLogin()}finally{window.fetch=original}})()"
+    )
+    page.wait_for(
+        "document.getElementById('session-status').textContent.includes('administrator')"
+        " && !document.getElementById('portal-admin-nav').hidden"
+    )
+    return {
+        "anonymous": initial,
+        "user": user_state,
+        "admin": page.evaluate(
+            "({role:portalRole,adminVisible:!document.getElementById('portal-admin-nav').hidden,"
+            "adminRoutes:[...document.querySelectorAll('#portal-admin-nav a')]"
+            ".map(link=>link.getAttribute('href'))})"
+        ),
+    }
+
+
 def exercise_admin(page: Cdp, clustered: bool) -> dict:
     page.wait_for("document.querySelector('#username')")
     page.evaluate(
@@ -410,6 +497,38 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
             "document.getElementById('account-name').textContent"
         )
     }
+    checks["admin_initial_route"] = page.evaluate(
+        "({hash:location.hash,"
+        "overview:!document.querySelector('.page[data-page=\"overview\"]').hidden,"
+        "accounts:!document.querySelector('.page[data-page=\"accounts\"]').hidden,"
+        "usersLoaded:document.getElementById('users').children.length,"
+        "sourcesLoaded:document.getElementById('sources').children.length})"
+    )
+    if (
+        checks["admin_initial_route"]["hash"] != "#/overview"
+        or not checks["admin_initial_route"]["overview"]
+        or checks["admin_initial_route"]["accounts"]
+        or checks["admin_initial_route"]["usersLoaded"] != 0
+        or checks["admin_initial_route"]["sourcesLoaded"] != 0
+    ):
+        raise RuntimeError(
+            f"admin initial route/lazy-load failed: "
+            f"{checks['admin_initial_route']}"
+        )
+    checks["admin_sidebar"] = page.evaluate(
+        "(() => {const sidebar=document.querySelector('.admin-sidebar');"
+        "return {position:getComputedStyle(sidebar).position,"
+        "overflowY:getComputedStyle(sidebar).overflowY,"
+        "height:Math.round(sidebar.getBoundingClientRect().height),"
+        "viewport:window.innerHeight};})()"
+    )
+    if checks["admin_sidebar"]["position"] != "fixed":
+        raise RuntimeError(f"admin sidebar is not fixed: {checks['admin_sidebar']}")
+    navigate_admin(
+        page,
+        "accounts",
+        "document.getElementById('users').textContent.includes('browser-admin')",
+    )
     checks["admin_hci"] = measure_admin_hci(page)
     if (
         checks["admin_hci"]["statusRole"] != "status"
@@ -443,6 +562,11 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
             f"admin operation/JSON HCI failed: "
             f"{checks['admin_operation_json_hci']}"
         )
+    navigate_admin(
+        page,
+        "overview",
+        "document.getElementById('cluster').textContent.includes('\"')",
+    )
     checks["admin_resilience"] = measure_admin_resilience(page)
     resilience = checks["admin_resilience"]
     if (
@@ -459,6 +583,11 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
         or not resilience["operationWriteControl"]
     ):
         raise RuntimeError(f"admin resilience contract failed: {resilience}")
+    navigate_admin(
+        page,
+        "sources",
+        "document.getElementById('sources').textContent.includes('C63')",
+    )
     page.evaluate("loadSources()")
     page.wait_for("document.getElementById('sources').textContent.includes('C63')")
     checks["admin_source_filter"] = page.evaluate(
@@ -499,7 +628,7 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
         "document.getElementById('source-health')"
         ".textContent.includes('\"points\"')"
     )
-    page.evaluate("loadOperationalViews()")
+    navigate_admin(page, "operations")
     if clustered:
         page.wait_for(
             "document.getElementById('config-status')"
@@ -548,6 +677,7 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
         checks["config_apply"] = page.evaluate(
             "JSON.parse(document.getElementById('config-status').textContent).generation"
         )
+    navigate_admin(page, "overview")
     page.evaluate("setMaintenance(true)")
     page.wait_for(
         "document.getElementById('maintenance').textContent.includes('true')"
@@ -563,6 +693,16 @@ def exercise_admin(page: Cdp, clustered: bool) -> dict:
         "document.getElementById('maintenance').textContent"
     )
     checks["admin_mobile_layout"] = measure_mobile_layout(page, "admin")
+    checks["admin_route_navigation"] = page.evaluate(
+        "({current:currentPage,"
+        "active:document.querySelector('#admin-nav [aria-current=\"page\"]')"
+        ".dataset.route,"
+        "title:document.title})"
+    )
+    if checks["admin_route_navigation"]["current"] != "overview":
+        raise RuntimeError(
+            f"admin route navigation failed: {checks['admin_route_navigation']}"
+        )
     return checks
 
 
@@ -575,13 +715,17 @@ def exercise_admin_mutations(
 ) -> dict:
     page.evaluate("window.confirm=()=>true; true")
     checks: dict = {}
+    navigate_admin(
+        page,
+        "accounts",
+        "document.getElementById('users').textContent.includes('browser-admin')",
+    )
 
     page.evaluate(
         "(() => {"
         "userRevision=null;"
-        "document.getElementById('user-id').value='browser-user';"
-        "document.getElementById('user-name').value='browser-user';"
-        "document.getElementById('user-password').value='user-secret';"
+        "document.getElementById('user-name').value='browseruser';"
+        "document.getElementById('user-password').value='User!Pass42x';"
         "document.getElementById('user-role').value='user';"
         "document.getElementById('user-enabled').checked=true;"
         "document.getElementById('user-ntrip-enabled').checked=true;"
@@ -595,10 +739,12 @@ def exercise_admin_mutations(
     if checks["user_create_status"].startswith("Error:"):
         raise RuntimeError(f"user create failed: {checks['user_create_status']}")
     page.wait_for(
-        "document.getElementById('users').textContent.includes('browser-user')"
+        "document.getElementById('users').textContent.includes('browseruser')"
     )
     checks["user_scope_flags"] = page.evaluate(
-        "fetch('/admin/v1/users/browser-user')"
+        "(() => {const user=usersCache.find(user=>user.username==='browseruser');"
+        "window.__browserUserId=user.user_id;"
+        "return fetch('/admin/v1/users/'+encodeURIComponent(user.user_id))})()"
         ".then(response=>response.json())"
         ".then(result=>({ntrip_enabled:result.user.ntrip_enabled,"
         "web_enabled:result.user.web_enabled}))"
@@ -611,14 +757,24 @@ def exercise_admin_mutations(
     checks["user_create"] = True
 
     if clustered:
+        navigate_admin(
+            page,
+            "overview",
+            "JSON.parse(document.getElementById('cluster').textContent).ready === true",
+        )
         page.wait_for(
             "JSON.parse(document.getElementById('cluster').textContent).ready === true",
             timeout=10,
         )
+        navigate_admin(
+            page,
+            "accounts",
+            "document.getElementById('users').textContent.includes('browseruser')",
+        )
     user_client = connect_local_client(
         clear_port,
-        "browser-user",
-        "user-secret",
+        "browseruser",
+        "User!Pass42x",
     )
     clients.append(user_client)
     page.evaluate("load()")
@@ -627,15 +783,25 @@ def exercise_admin_mutations(
         checks["sessions_after_client"] = page.evaluate(
             "fetch('/admin/v1/sessions').then(response=>response.json())"
         )
+        navigate_admin(
+            page,
+            "near",
+            "document.getElementById('sessions').textContent.includes('browseruser')",
+        )
         page.wait_for(
             "document.getElementById('sessions')"
-            ".textContent.includes('browser-user')"
+            ".textContent.includes('browseruser')"
+        )
+        navigate_admin(
+            page,
+            "accounts",
+            "document.getElementById('users').textContent.includes('browseruser')",
         )
 
     page.evaluate(
         "(() => {"
         "const row=[...document.querySelectorAll('#users tr')]"
-        ".find(row=>row.textContent.includes('browser-user'));"
+        ".find(row=>row.textContent.includes('browseruser'));"
         "row.querySelectorAll('button')[0].click();"
         "document.getElementById('user-enabled').checked=false;"
         "return saveUser();"
@@ -643,7 +809,7 @@ def exercise_admin_mutations(
     )
     page.wait_for(
         "document.getElementById('users').textContent"
-        ".includes('browser-useruserfalse')"
+        ".includes('browseruseruserfalse')"
     )
     if not user_client.wait_closed():
         raise RuntimeError("disabling user did not disconnect the NTRIP client")
@@ -652,7 +818,7 @@ def exercise_admin_mutations(
     page.evaluate(
         "(() => {"
         "const row=[...document.querySelectorAll('#users tr')]"
-        ".find(row=>row.textContent.includes('browser-user'));"
+        ".find(row=>row.textContent.includes('browseruser'));"
         "row.querySelectorAll('button')[0].click();"
         "document.getElementById('user-enabled').checked=true;"
         "document.getElementById('user-web-enabled').checked=true;"
@@ -661,10 +827,10 @@ def exercise_admin_mutations(
     )
     page.wait_for(
         "document.getElementById('users').textContent"
-        ".includes('browser-userusertrue')"
+        ".includes('browseruserusertrue')"
     )
     checks["user_scope_flags_update"] = page.evaluate(
-        "fetch('/admin/v1/users/browser-user')"
+        "fetch('/admin/v1/users/'+encodeURIComponent(window.__browserUserId))"
         ".then(response=>response.json())"
         ".then(result=>({ntrip_enabled:result.user.ntrip_enabled,"
         "web_enabled:result.user.web_enabled}))"
@@ -682,8 +848,8 @@ def exercise_admin_mutations(
         "(() => {"
         "mountRevision=null;"
         "document.getElementById('mount-name').value='TMP1';"
-        "document.getElementById('mount-owner').value='browser-user';"
-        "document.getElementById('mount-password').value='upload-secret';"
+        "document.getElementById('mount-owner').value='browseruser';"
+        "document.getElementById('mount-password').value='Upload!Pass42x';"
         "document.getElementById('mount-region').value='e2e';"
         "document.getElementById('mount-latitude').value='31.2';"
         "document.getElementById('mount-longitude').value='121.4';"
@@ -746,7 +912,10 @@ def exercise_admin_mutations(
         "})()"
     )
     page.wait_for(
-        "document.getElementById('mountpoints').textContent.includes('TMP1browser-userfalse')"
+        "(() => {const row=[...document.querySelectorAll('#mountpoints tr')]"
+        ".find(row=>row.textContent.includes('TMP1'));"
+        "return row&&row.textContent.includes('browseruser')"
+        "&&row.textContent.includes('false')})()"
     )
     checks["mountpoint_metadata_update"] = page.evaluate(
         "fetch('/admin/v1/mountpoints/TMP1')"
@@ -787,17 +956,23 @@ def exercise_admin_mutations(
     page.evaluate(
         "(() => {"
         "const row=[...document.querySelectorAll('#users tr')]"
-        ".find(row=>row.textContent.includes('browser-user'));"
+        ".find(row=>row.textContent.includes('browseruser'));"
         "row.querySelectorAll('button')[1].click();"
         "return true;"
         "})()"
     )
     checks["user_delete_confirmation"] = accept_confirmation(page)
     page.wait_for(
-        "!document.getElementById('users').textContent.includes('browser-user')"
+        "!document.getElementById('users').textContent.includes('browseruser')"
     )
     checks["user_delete"] = True
 
+    navigate_admin(
+        page,
+        "security",
+        "document.getElementById('blacklist').children.length > 0"
+        " || document.getElementById('api-tokens-section').hidden === false",
+    )
     page.evaluate(
         "(() => {"
         "blacklistRevision=null;"
@@ -884,24 +1059,29 @@ def exercise_admin_mutations(
         )
 
     if clustered:
+        navigate_admin(
+            page,
+            "accounts",
+            "document.getElementById('users').textContent.includes('browser-admin')",
+        )
         page.evaluate(
             "(() => {"
             "userRevision=null;"
-            "document.getElementById('user-id').value='batch-user';"
-            "document.getElementById('user-name').value='batch-user';"
-            "document.getElementById('user-password').value='batch-secret';"
+            "document.getElementById('user-name').value='batchuser';"
+            "document.getElementById('user-password').value='Batch!Pass42x';"
             "document.getElementById('user-role').value='user';"
             "document.getElementById('user-enabled').checked=true;"
             "return saveUser();"
             "})()"
         )
         page.wait_for(
-            "document.getElementById('users').textContent.includes('batch-user')"
+            "document.getElementById('users').textContent.includes('batchuser')"
         )
+        navigate_admin(page, "operations")
         page.evaluate(
             "(() => {"
             "document.getElementById('batch-action').value='users.disable';"
-            "document.getElementById('batch-targets').value='batch-user';"
+            "document.getElementById('batch-targets').value='batchuser';"
             "return previewBatchDisable();"
             "})()"
         )
@@ -920,10 +1100,14 @@ def exercise_admin_mutations(
             "})()",
             timeout=20,
         )
-        page.evaluate("load()")
+        navigate_admin(
+            page,
+            "accounts",
+            "document.getElementById('users').textContent.includes('batchuser')",
+        )
         page.wait_for(
             "document.getElementById('users').textContent"
-            ".includes('batch-useruserfalse')"
+            ".includes('batchuseruserfalse')"
         )
         checks["batch_users_disable"] = page.evaluate(
             "document.getElementById('operation-id').value"
@@ -931,19 +1115,23 @@ def exercise_admin_mutations(
         page.evaluate(
             "(() => {"
             "const row=[...document.querySelectorAll('#users tr')]"
-            ".find(row=>row.textContent.includes('batch-user'));"
+            ".find(row=>row.textContent.includes('batchuser'));"
             "row.querySelectorAll('button')[1].click();"
             "return true;"
             "})()"
         )
         accept_confirmation(page)
         page.wait_for(
-            "!document.getElementById('users').textContent.includes('batch-user')"
+            "!document.getElementById('users').textContent.includes('batchuser')"
         )
 
     owner_client = connect_local_client(clear_port, "owner", "secret")
     clients.append(owner_client)
-    page.evaluate("load()")
+    navigate_admin(
+        page,
+        "near",
+        "document.getElementById('sessions').textContent.includes('owner')",
+    )
     page.wait_for(
         "(() => {"
         "const row=[...document.querySelectorAll('#sessions tr')]"
@@ -972,6 +1160,11 @@ def exercise_admin_mutations(
     )
     checks["session_disconnect_kicks_client"] = True
 
+    navigate_admin(
+        page,
+        "sources",
+        "document.getElementById('sources').textContent.includes('C63')",
+    )
     page.evaluate(
         "(() => {"
         "const row=[...document.querySelectorAll('#sources tr')]"
@@ -998,6 +1191,11 @@ def exercise_admin_mutations(
     page.evaluate("loadSources()")
     page.wait_for(
         "document.getElementById('sources').textContent.includes('C63')"
+    )
+    navigate_admin(
+        page,
+        "accounts",
+        "document.getElementById('mountpoints').textContent.includes('C63')",
     )
     page.evaluate(
         "(() => {"
@@ -1651,7 +1849,8 @@ def measure_admin_operation_and_json_hci(page: Cdp) -> dict:
         "const actions=[...document.querySelectorAll('#batch-action option')]"
         ".map(option=>option.value);"
         "document.getElementById('mount-name').value='JSONTEST';"
-        "document.getElementById('mount-owner').value='owner-id';"
+        "document.getElementById('mount-owner').value='owner';"
+        "document.getElementById('mount-password').value='Upload!Pass42x';"
         "document.getElementById('mount-source-expectation').value='{bad';"
         "await saveMount();"
         "const jsonValid=document.getElementById('mount-source-expectation')"
@@ -1668,7 +1867,8 @@ def measure_admin_resilience(page: Cdp) -> dict:
         "(async()=>{"
         "resetMount();"
         "document.getElementById('mount-name').value='VALIDATION';"
-        "document.getElementById('mount-owner').value='owner-id';"
+        "document.getElementById('mount-owner').value='owner';"
+        "document.getElementById('mount-password').value='Upload!Pass42x';"
         "document.getElementById('mount-latitude').value='31.2';"
         "await saveMount();"
         "const coordinateError={lat:document.getElementById('mount-latitude')"
@@ -1676,8 +1876,7 @@ def measure_admin_resilience(page: Cdp) -> dict:
         ".getAttribute('aria-invalid'),message:document.getElementById('mount-validation')"
         ".textContent};"
         "resetMount();"
-        "document.getElementById('user-id').value='missing-password';"
-        "document.getElementById('user-name').value='missing-password';"
+        "document.getElementById('user-name').value='missingpassword';"
         "await saveUser();"
         "const userError={password:document.getElementById('user-password')"
         ".getAttribute('aria-invalid'),message:document.getElementById('user-validation')"
@@ -1800,6 +1999,9 @@ def measure_public_monitor_recovery(page: Cdp) -> dict:
         "try{await monitor('C63')}finally{window.fetch=original}"
         "return document.getElementById('status').textContent;})()"
     )
+    page.evaluate(
+        "if(socket)socket.close();if(chartTimer)clearInterval(chartTimer);true"
+    )
     return {
         "reconnect": reconnect,
         "idleSession": idle_session,
@@ -1827,6 +2029,7 @@ def exercise_signed_upgrade_browser(
             "document.getElementById('data-freshness')"
             ".textContent.startsWith('Data current;')"
         )
+        navigate_admin(page, "upgrade")
         payload = json.dumps(request_body)
         page.evaluate(
             "document.getElementById('upgrade-json').value="
@@ -1916,6 +2119,7 @@ def expected_resource_error(url: str, status: int) -> bool:
     return (
         url.endswith("/favicon.ico")
         or url.endswith("/admin/v1/auth/session") and status in (0, 401)
+        or url.endswith("/admin/v1/auth/login") and status == 405
         or url.endswith("/admin/v1/config/revisions?limit=20")
         and status in (0, 503)
         or url.endswith("/admin/v1/operations/missing")
@@ -2323,14 +2527,15 @@ def run_test(temp: Path, clustered: bool) -> dict:
         "account_db": "accounts.redb",
         "tls_certificate": "server.crt",
         "tls_private_key": "server.key",
+        "tls_expected_names": ["localhost", "127.0.0.1"],
         "client_auth_required": True,
         "client_auth_require_tls": False,
         "source_auth_require_tls": False,
         "head_timeout_ms": 5000,
         "public_map_tiles": {
             "url_template": (
-                "https://webst01.is.autonavi.com/appmaptile"
-                "?style=6&x={x}&y={y}&z={z}"
+                "https://webrd01.is.autonavi.com/appmaptile"
+                "?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
                 if clustered
                 else "https://a.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png"
             ),
@@ -2342,7 +2547,6 @@ def run_test(temp: Path, clustered: bool) -> dict:
     }
     upgrade_request = None
     if clustered:
-        config["tls_bind"] = f"127.0.0.1:{tls_port}"
         config["cluster"] = {
             "etcd_endpoints": [f"http://127.0.0.1:{etcd_client_port}"],
             "cluster_id": "browser-e2e",
@@ -2544,8 +2748,14 @@ def run_test(temp: Path, clustered: bool) -> dict:
         public.evaluate("refreshMap()")
         result["checks"]["public_map_data"] = public.evaluate(
             "({features:(mapData?.features||[]).length,"
-            "sample:(mapData?.features||[])[0]?.properties||null})"
+            "sample:(mapData?.features||[])[0]?.properties||null,"
+            "zoom:mapCamera.zoom})"
         )
+        if result["checks"]["public_map_data"]["zoom"] > 3:
+            raise RuntimeError(
+                f"public map did not retain the global overview: "
+                f"{result['checks']['public_map_data']}"
+            )
         public.wait_for("document.querySelectorAll('#map circle').length > 0")
         result["checks"]["public_directory_map"] = public.evaluate(
             "({mounts:document.getElementById('mounts').textContent,"
@@ -2659,6 +2869,7 @@ def run_test(temp: Path, clustered: bool) -> dict:
                 source,
             )
         )
+        result["checks"]["unified_portal"] = exercise_unified_portal(public)
         with request(f"http://127.0.0.1:{health_port}/metrics") as response:
             metrics_text = response.read().decode("utf-8")
         required_metrics = [

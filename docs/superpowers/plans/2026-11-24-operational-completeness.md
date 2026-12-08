@@ -135,10 +135,19 @@ Evidence:
 
 ## Task 15: Final External Acceptance
 
-**Status:** Pending. Blocked by explicitly protected external environments and
-the user's instruction not to touch the soak servers.
+**Status:** In progress. The frozen 72-hour soak completed on 2026-11-27 and
+G0 passed. The four local units emitted valid result JSON; the cross-region unit
+ran for the configured 259,200 seconds and its shutdown-time `Broken pipe` is
+accepted as normal connection teardown. Other external acceptance items remain
+pending.
 
-- [ ] Complete the 72-hour soak without touching the current frozen run.
+- [x] Let the current frozen 72-hour soak reach its configured duration without
+  restarting or modifying the units.
+- [x] Collect the four local result JSON files, stderr/systemd evidence,
+  resource samples and post-run active-source/session/command checks.
+- [x] Confirm the cross-region unit reached the configured duration and classify
+  its shutdown `Broken pipe` as expected teardown rather than a data-plane
+  failure.
 - [ ] Execute a signed rolling upgrade and rollback across four real nodes.
 - [ ] Obtain a traceable real CMR/CMR+ capture.
 - [ ] Validate production DNS/GeoDNS/LB and OCSP behavior.
@@ -150,3 +159,42 @@ Additional receiver models and other commercial clients were explicitly removed
 from the acceptance scope by the user on 2026-11-26. The completed RTKLIB,
 `strsvr`, BKG BNC, Lefebure, u-center and real CH340 evidence remains part of
 the compatibility record.
+
+## Task 16: V3 Unified PKI Deployment Acceptance
+
+**Status:** Pending. Code and local automated tests are complete in the dirty
+worktree, but V3 has not been committed, pushed or deployed.
+
+**Ordering:** G0 passed on 2026-11-27. V3 deployment acceptance may now start;
+it has not started yet.
+
+- [ ] Freeze the V3 candidate and rerun the full local automated gate.
+- [ ] Build the edge artifact with `--no-default-features` and verify issuer
+  commands and CA private keys are absent.
+- [ ] Bootstrap three real core nodes with one-time tokens before etcd quorum.
+- [ ] Verify one node certificate is reused by etcd, Coordinator, Relay, Admin,
+  Enrollment and Renewal on each node.
+- [ ] Verify exactly one Active Issuer and test lease failover during issuance.
+- [ ] Enroll at least two public edge nodes with no token and no certificate;
+  verify pending isolation, Admin approval/rejection and one-time activation.
+- [ ] Verify Admin login over HTTP and HTTPS without browser client
+  certificates, including cookie/HSTS/WebSocket scheme behavior.
+- [ ] Verify node certificate renewal, `CURRENT` switching, RCaster TLS reload
+  and the external etcd `LoadCredential` rolling-restart procedure.
+- [ ] Execute PKI-023 through PKI-034: valid-certificate reconnect, normal
+  restart, lost local identity, pending/issued enrollment interruption,
+  offline expiry, revoked reconnect, permanent retirement, interrupted
+  activation, partial `CURRENT`, duplicate caster ID and control-plane
+  outage recovery.
+- [ ] Revoke a test node and verify signed CRL convergence plus rejection of new
+  Renewal and Relay connections.
+- [ ] Validate public NTRIP TLS with a real receiver and reject self-signed,
+  internal-CA, key-mismatch, wrong-SAN and expired material.
+- [ ] Complete one Issuing CA rotation across all core nodes; force node
+  re-signing individually and verify no trust outage.
+- [ ] Audit Git, etcd, logs, HTTP responses and evidence packages for private
+  keys, tokens and passwords.
+- [ ] Exercise rollback and record evidence in the acceptance matrix.
+
+Execution checklist:
+[`../rcaster-v3-pki-acceptance-checklist.md`](../../rcaster-v3-pki-acceptance-checklist.md)

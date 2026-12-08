@@ -3765,7 +3765,10 @@ CAS 和 NET 记录由 Caster Config 生成，并随配置 generation 自动同�
 
 ### 11.1 系统合成挂载点
 
-Caster Config 的 `near.enabled=true` 时，每个 Caster 在本地创建同名系统挂载点，名称完全取自 `near.mountpoint`。示例值是 `AUTO_NEAR`，没有固定保留字。
+Caster Config 的 `near.enabled=true` 时，每个 Caster 在本地提供系统挂载点。
+Standalone 名称取自文件配置 `near.mountpoint`。集群模式使用 etcd 共享
+Caster Config 的 `near_mountpoint`，默认值为 `AUTO_NEAR`；文件中的
+`near.mountpoint` 只作为共享配置尚不可用时的回退值。名称没有固定保留字。
 
 它：
 
@@ -3813,7 +3816,9 @@ Caster Config 的 `near.enabled=true` 时，每个 Caster 在本地创建同名�
 
 * 已有 NEAR 客户端 session 关闭。
 
-修改 `near.mountpoint` 时，旧名称立即停止接受新连接，已有 NEAR session 关闭；客户端使用新名称重新连接。
+管理端通过 `GET/PUT /admin/v1/near/mountpoint` 读取和修改集群名称。PUT 递增
+共享配置 generation，并写入 etcd；所有节点的新 STR 和新 NEAR 请求使用新名称。
+已有 NEAR session 保持当前连接，客户端重连时使用新名称。
 
 ### 11.2 本地空间索引
 
@@ -4129,8 +4134,10 @@ GET    /admin/v1/audit
 GET    /admin/v1/relays
 GET    /admin/v1/near
 GET    /admin/v1/near/clients
+GET    /admin/v1/near/mountpoint
 GET    /admin/v1/cluster/status
 POST   /admin/v1/config/reload
+PUT    /admin/v1/near/mountpoint
 
 GET    /admin/v1/streams/{mountpoint}/summary
 POST   /admin/v1/streams/{mountpoint}/monitor
